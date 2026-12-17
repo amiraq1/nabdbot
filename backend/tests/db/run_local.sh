@@ -4,7 +4,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 MIGRATIONS_DIR="${REPO_ROOT}/backend/db/migrations"
-TEST_FILE="${REPO_ROOT}/backend/tests/db/test_rls_isolation.py"
+TEST_DIR="${REPO_ROOT}/backend/tests/db"
+TEST_FILES=(
+    "${TEST_DIR}/test_rls_isolation.py"
+    "${TEST_DIR}/test_auth_sessions.py"
+)
 
 PG_IMAGE="${NABDBOT_PG_IMAGE:-postgres:16-alpine}"
 PG_DB="nabdbot_test"
@@ -44,9 +48,9 @@ pick_free_port() {
 
 run_pytest() {
     if command -v python3 >/dev/null 2>&1 && python3 -m pytest --version >/dev/null 2>&1; then
-        python3 -m pytest -v "${TEST_FILE}"
+        python3 -m pytest -v "${TEST_FILES[@]}"
     elif command -v pytest >/dev/null 2>&1; then
-        pytest -v "${TEST_FILE}"
+        pytest -v "${TEST_FILES[@]}"
     else
         if [[ "${STRICT_MODE}" == "1" ]]; then
             echo "[run_local] pytest is not installed and NABDBOT_STRICT_DB_TESTS=1; failing." >&2
@@ -101,7 +105,8 @@ echo "[run_local] Applying migrations..."
 for sql_file in \
     "${MIGRATIONS_DIR}/0001_roles.sql" \
     "${MIGRATIONS_DIR}/0002_core_tables.sql" \
-    "${MIGRATIONS_DIR}/0003_rls.sql"; do
+    "${MIGRATIONS_DIR}/0003_rls.sql" \
+    "${MIGRATIONS_DIR}/0004_auth_sessions.sql"; do
     docker exec -i "${CONTAINER_NAME}" \
         psql -v ON_ERROR_STOP=1 -U "${PG_SUPERUSER}" -d "${PG_DB}" < "${sql_file}"
 done
