@@ -1,0 +1,97 @@
+# ==============================================================================
+# Nabdbot Monorepo .gitignore (Phase 0 — Fail-Closed Secrets & Build Hygiene)
+# ==============================================================================
+
+# --- Secrets, Keys, Certificates & Credentials (NEVER commit) ---
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.crt
+*.cer
+*.der
+*.jks
+*.keystore
+*.bks
+*.ed25519
+*.secret
+*.secrets
+*.token
+keystore.properties
+signing.properties
+upload-keystore.properties
+google-services.json
+client_secret*.json
+service-account*.json
+*credentials*.json
+private_key*
+*_private*
+secrets/
+.secrets/
+
+# --- Environment Files ---
+.env
+.env.*
+!.env.example
+*.env.local
+
+# --- Android / Gradle / Kotlin Build Artifacts ---
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.hprof
+.gradle/
+build/
+app/build/
+*/build/
+local.properties
+captures/
+.cxx/
+.externalNativeBuild/
+output-metadata.json
+
+# --- Python / FastAPI / Worker Caches & Virtual Environments ---
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.egg-info/
+.eggs/
+dist/
+wheels/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.cover
+coverage.xml
+
+# --- Infrastructure, Containers, Databases & Logs ---
+*.log
+logs/
+*.pid
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+pgdata/
+postgres_data/
+*.sqlite
+*.db
+
+# --- IDE & OS Artifacts ---
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~

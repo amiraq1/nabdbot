@@ -1,0 +1,146 @@
+name: Nabdbot CI Security & Governance Gates
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  timings-contract:
+    name: Validate config/timings.json against schema
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install jsonschema validator
+        run: python -m pip install --no-cache-dir "jsonschema>=4.23,<5"
+
+      - name: Validate timings.json against timings.schema.json
+        run: |
+          python - <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from jsonschema import Draft202012Validator
+
+          timings_path = Path("config/timings.json")
+          schema_path = Path("config/timings.schema.json")
+
+          timings = json.loads(timings_path.read_text(encoding="utf-8"))
+          schema = json.loads(schema_path.read_text(encoding="utf-8"))
+
+          Draft202012Validator.check_schema(schema)
+          validator = Draft202012Validator(schema)
+          errors = sorted(validator.iter_errors(timings), key=lambda e: list(e.path))
+          if errors:
+              for err in errors:
+                  loc = ".".join(str(p) for p in err.path) or "<root>"
+                  print(f"Schema violation at {loc}: {err.message}", file=sys.stderr)
+              sys.exit(1)
+
+          sse = timings["sse"]
+          assert sse["reconnect_backoff_min_seconds"] <= sse["reconnect_backoff_max_seconds"], (
+              "sse.reconnect_backoff_min_seconds must be <= reconnect_backoff_max_seconds"
+          )
+          assert sse["heartbeat_miss_reconnect_seconds"] > sse["heartbeat_interval_seconds"], (
+              "sse.heartbeat_miss_reconnect_seconds must be > heartbeat_interval_seconds"
+          )
+
+          api = timings["api_limits"]
+          assert api["default_pagination_limit"] <= api["max_pagination_limit"], (
+              "api_limits.default_pagination_limit must be <= max_pagination_limit"
+          )
+
+          assert timings["model_gateway"]["allow_paid_fallback"] is False, (
+              "model_gateway.allow_paid_fallback must remain false"
+          )
+
+          print("config/timings.json passed strict schema and invariant validation.")
+          PY
+
+  gitleaks:
+    name: Secrets Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full Git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks (fail on any secret)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks:v8.21.2 \
+            detect --source=/repo --redact --verbose --exit-code 1
+
+  semgrep:
+    name: SAST Scan (Semgrep)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Semgrep
+        run: python -m pip install --no-cache-dir "semgrep>=1.99,<2"
+
+      - name: Run Semgrep (fail on ERROR/CRITICAL findings)
+        run: |
+          semgrep scan \
+            --config p/default \
+            --config p/secrets \
+            --severity ERROR \
+            --error \
+            --metrics=off \
+            .
+
+  trivy-fs:
+    name: Filesystem & Misconfig Scan (Trivy fs)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Trivy fs (fail on CRITICAL or secret)
+        uses: aquasecurity/trivy-action@0.29.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln,misconfig,secret"
+          severity: "CRITICAL"
+          exit-code: "1"
+          format: "table"
+
+      - name: Run Trivy secret check (fail on any secret severity)
+        uses: aquasecurity/trivy-action@0.29.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "secret"
+          severity: "CRITICAL,HIGH,MEDIUM,LOW"
+          exit-code: "1"
+          format: "table"
+
+# Phase 1+ gates to be enabled alongside application code (PRD-v1.3.md Section 11.2):
+# - Real PostgreSQL integration + FORCE RLS test suite (TC-SEC-01..04, TC-SEC-36)
+# - API Security test suite (TC-SEC-01..48)
+# - SCA dependency scan, APK static check, SBOM generation, and isolated signed release
