@@ -1,6 +1,6 @@
-# أمان قاعدة البيانات والهجرات (`PR-1` — `SEC-01`)
+# أمان قاعدة البيانات والهجرات (`PR-1` — `SEC-01` و`PR-2` — `SEC-04`/`SEC-07`)
 
-تُطبّق هذه الهجرات عزل البيانات الصلب (`FORCE ROW LEVEL SECURITY`) وفصل الأدوار في PostgreSQL وفق [`docs/PRD-v1.3.md`](../../docs/PRD-v1.3.md) (الأقسام `6.1`، `6.5`، `8`، و`TC-SEC-36` بما يشمل المعرّفات الفرعية `TC-SEC-36a` و`TC-SEC-36b`؛ بينما تخص `TC-SEC-37` و`TC-SEC-38` في الـ PRD الموافقات الذرية و`Egress` على الترتيب).
+تُطبّق هذه الهجرات عزل البيانات الصلب (`FORCE ROW LEVEL SECURITY`) وفصل الأدوار في PostgreSQL وفق [`docs/PRD-v1.3.md`](../../docs/PRD-v1.3.md) (الأقسام `6.1`، `6.4`، `6.5`، `6.6`، `8`، و`TC-SEC-33`، `TC-SEC-36` بما يشمل `TC-SEC-36a` و`TC-SEC-36b`، و`TC-SEC-39`، و`TC-SEC-42`؛ بينما تخص `TC-SEC-37` و`TC-SEC-38` في الـ PRD الموافقات الذرية و`Egress` على الترتيب)، مع الالتزام بـ [`ADR-003`](../../docs/adr/ADR-003-session-token-lifetimes.md) و[`ADR-006`](../../docs/adr/ADR-006-oidc-scopes-mvp-boundary.md).
 
 ---
 
@@ -11,6 +11,9 @@
 1. [`migrations/0001_roles.sql`](migrations/0001_roles.sql) — يُنفّذ بصلاحية تهيئة القاعدة (مثل مسؤول النشر) لإنشاء الأدوار الخمسة بدون صلاحيات `SUPERUSER` أو `BYPASSRLS` أو `CREATEDB` أو `CREATEROLE`، وبلا كلمات مرور داخل الملف.
 2. [`migrations/0002_core_tables.sql`](migrations/0002_core_tables.sql) — يُنفّذ ضمن معاملة تضبط `SET LOCAL ROLE nabdbot_owner` لإنشاء الجداول الأساسية (`users`, `conversations`, `messages`, `agent_runs`, `approvals`, `memories`, `tools`, `audit_log`) وقيودها وفهارسها.
 3. [`migrations/0003_rls.sql`](migrations/0003_rls.sql) — يُنفّذ ضمن معاملة تضبط `SET LOCAL ROLE nabdbot_owner` لتفعيل `ENABLE` و`FORCE ROW LEVEL SECURITY` على الجداول الحساسة وتطبيق الصلاحيات الدقيقة لكل دور.
+4. [`migrations/0004_auth_sessions.sql`](migrations/0004_auth_sessions.sql) — يُنفّذ ضمن معاملة تضبط `SET LOCAL ROLE nabdbot_owner` لإنشاء جداول المصادقة والجلسات (`identities`, `oidc_auth_challenges`, `sessions`, `refresh_tokens`) مع `ENABLE` و`FORCE ROW LEVEL SECURITY` وسياسات الفشل المغلق وصلاحيات `nabdbot_app` الدقيقة (بلا وصول لـ `nabdbot_worker` و`nabdbot_audit` و`nabdbot_admin`) ودوال `SECURITY INVOKER` مقيدة `search_path` للاستهلاك الذري لتحدي OIDC وتدوير `refresh_token` وإبطال الجلسة.
+
+توثّق [`queries/auth_rotation.sql`](queries/auth_rotation.sql) أنماط المعاملات القياسية لـ `OIDC` والتدوير الذري لرموز التحديث (`SELECT ... FOR UPDATE`) وكشف إعادة الاستخدام وإبطال العائلة.
 
 > **ملاحظة الأسرار:** لا يحتوي المستودع أي كلمات مرور أو سلاسل اتصال حقيقية. تُنشأ حسابات الدخول أو تُضبط كلمات المرور خارج المستودع عبر مدير الأسرار أو متغيرات البيئة في بيئة التشغيل.
 
@@ -21,10 +24,10 @@
 | الدور | الغرض | القيود والصلاحيات |
 | :--- | :--- | :--- |
 | **`nabdbot_owner`** | مالك الجداول ومنفذ الهجرات | يملك الجداول، `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. لا يتجاوز RLS بسبب `FORCE ROW LEVEL SECURITY`. |
-| **`nabdbot_app`** | دور تطبيق الخادم (FastAPI) | `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. وصول مقيد بـ RLS للجداول المملوكة للمستخدم، `SELECT` فقط على `tools`، و`INSERT`/`SELECT` على `audit_log` (ممنوع `UPDATE`/`DELETE`/`TRUNCATE`). |
-| **`nabdbot_worker`** | دور العامل غير المتزامن | `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. نفس حدود العزل الإلزامية قبل معالجة بيانات أي مستخدم، مع حصر صلاحيته على `SELECT` فقط على جدول `users` (بلا `INSERT`/`UPDATE`/`DELETE`). |
-| **`nabdbot_audit`** | دور التدقيق والمراجعة | `INSERT` و`SELECT` على `audit_log` فقط؛ ممنوع عليه `UPDATE`/`DELETE`/`TRUNCATE`، وبلا أي صلاحية على جداول المستخدمين أو `tools`. |
-| **`nabdbot_admin`** | الدور الإداري للأدوات | `SELECT`/`INSERT`/`UPDATE`/`DELETE` على `tools` فقط؛ بلا أي صلاحية على جداول المستخدمين أو `audit_log`. |
+| **`nabdbot_app`** | دور تطبيق الخادم (FastAPI) | `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. وصول مقيد بـ RLS للجداول المملوكة للمستخدم وجداول المصادقة/الجلسات (`identities`, `sessions` CRUD؛ `oidc_auth_challenges`, `refresh_tokens` `SELECT`/`INSERT`/`UPDATE` فقط بلا `DELETE`؛ وتنفيذ دوال المصادقة `SECURITY INVOKER`)، و`SELECT` فقط على `tools`، و`INSERT`/`SELECT` على `audit_log` (ممنوع `UPDATE`/`DELETE`/`TRUNCATE`). |
+| **`nabdbot_worker`** | دور العامل غير المتزامن | `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. نفس حدود العزل الإلزامية قبل معالجة بيانات أي مستخدم، مع حصر صلاحيته على `SELECT` فقط على جدول `users` (بلا `INSERT`/`UPDATE`/`DELETE`)، وبلا أي صلاحية على جداول `identities` أو `oidc_auth_challenges` أو `sessions` أو `refresh_tokens`. |
+| **`nabdbot_audit`** | دور التدقيق والمراجعة | `INSERT` و`SELECT` على `audit_log` فقط؛ ممنوع عليه `UPDATE`/`DELETE`/`TRUNCATE`، وبلا أي صلاحية على جداول المستخدمين أو المصادقة/الجلسات أو `tools`. |
+| **`nabdbot_admin`** | الدور الإداري للأدوات | `SELECT`/`INSERT`/`UPDATE`/`DELETE` على `tools` فقط؛ بلا أي صلاحية على جداول المستخدمين أو المصادقة/الجلسات أو `audit_log`. |
 
 > **الأسماء المرجعية المعتمدة للأدوار (`Canonical Role Naming`):** تعد أسماء `nabdbot_owner` و`nabdbot_app` و`nabdbot_worker` و`nabdbot_audit` و`nabdbot_admin` هي الأسماء الرسمية المعتمدة في قاعدة البيانات والهجرات والاختبارات (مقابل الأسماء التصورية السابقة في وثائق التصميم مثل `db_owner` و`app_user` و`admin_role` و`audit_reader`/`audit_admin`).
 
@@ -38,7 +41,7 @@
   ```
 * **ممنوع** استخدام `SET app.current_user_id` على مستوى الجلسة؛ لأن تجمع الاتصالات (`Connection Pool` / `PgBouncer`) يعيد استخدام الاتصال نفسه لطلبات لاحقة، ما يسبب تسرب سياق بين مستخدمين.
 * `SET LOCAL` ينتهي أثره تلقائياً عند `COMMIT` أو `ROLLBACK`.
-* **الفشل المغلق (`Fail-Closed`):** تعتمد سياسات RLS على `NULLIF(current_setting('app.current_user_id', true), '')::uuid`. عند غياب الهوية أو فراغها ترجع الاستعلامات **صفر صفوف** وتُرفض عمليات الكتابة صراحةً؛ وعند تمرير نص غير UUID يفشل التحويل فوراً.
+* **الفشل المغلق (`Fail-Closed`):** تعتمد سياسات RLS على `NULLIF(current_setting('app.current_user_id', true), '')::uuid` (و`app.oidc_state_hash` لتحديات OIDC قبل الهوية، إضافةً إلى سياسات `SELECT`-فقط ضيقة عبر `app.oidc_provider`/`app.oidc_provider_subject` و`app.refresh_token_hash` لحل `user_id` قبل تثبيت `app.current_user_id`). عند غياب الهوية أو فراغها ترجع الاستعلامات **صفر صفوف** وتُرفض عمليات الكتابة صراحةً؛ وعند تمرير نص غير UUID يفشل التحويل فوراً.
 
 ---
 
@@ -51,7 +54,7 @@
 
 ## 5. تشغيل اختبارات العزل محلياً
 
-تعتمد اختبارات [`../tests/db/test_rls_isolation.py`](../tests/db/test_rls_isolation.py) على `pytest` و`psycopg` ومتغيرات البيئة الآتية:
+تعتمد اختبارات [`../tests/db/test_rls_isolation.py`](../tests/db/test_rls_isolation.py) و[`../tests/db/test_auth_sessions.py`](../tests/db/test_auth_sessions.py) على `pytest` و`psycopg` ومتغيرات البيئة الآتية:
 
 * `NABDBOT_TEST_OWNER_DSN`
 * `NABDBOT_TEST_APP_DSN`

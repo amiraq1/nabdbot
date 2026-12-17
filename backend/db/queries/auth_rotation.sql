@@ -1,0 +1,104 @@
+-- PR-2 (SEC-04 + SEC-07): Transactional SQL patterns for OIDC challenge consumption,
+-- pre-auth user_id resolution under FORCE RLS, atomic refresh token rotation,
+-- reuse detection, and session revocation.
+--
+-- Note: In runtime FastAPI code, every block below executes inside a short
+-- transaction (BEGIN ... COMMIT) as role `nabdbot_app`, using SET LOCAL so no
+-- GUC context leaks across pooled connections (TC-SEC-36b).
+
+-- =============================================================================
+-- Pattern 1: OIDC Start (Insert Challenge with 300s TTL)
+-- =============================================================================
+-- 1. Compute SHA-256 hex digests of CSPRNG `state` and `nonce` in app memory.
+-- 2. Pin `app.oidc_state_hash` transaction-locally, then insert challenge:
+--
+-- BEGIN;
+-- SELECT set_config('app.oidc_state_hash', :state_hash, true);
+-- INSERT INTO public.oidc_auth_challenges (
+--     state_hash, nonce_hash, code_verifier_hash, redirect_uri, expires_at
+-- )
+-- VALUES (
+--     :state_hash, :nonce_hash, :code_verifier_hash, :redirect_uri,
+--     now() + INTERVAL '300 seconds'
+-- )
+-- RETURNING id, expires_at;
+-- COMMIT;
+
+-- =============================================================================
+-- Pattern 2: OIDC Exchange (Atomic Single-Use Challenge Consumption + Identity Lookup)
+-- =============================================================================
+-- 1. Consume challenge atomically (FOR UPDATE + single-use + expiry check):
+--
+-- BEGIN;
+-- SELECT set_config('app.oidc_state_hash', :state_hash, true);
+-- SELECT challenge_id, nonce_hash, code_verifier_hash, redirect_uri, status
+-- FROM public.consume_oidc_challenge(:state_hash);
+-- COMMIT;
+--
+-- 2. After server-side Google token exchange & JWKS/iss/aud/exp/nonce/email_verified checks:
+--    Resolve existing user_id via narrow SELECT-only RLS policy, or create user+identity:
+--
+-- BEGIN;
+-- SELECT set_config('app.oidc_provider', 'google', true);
+-- SELECT set_config('app.oidc_provider_subject', :provider_subject, true);
+-- SELECT user_id FROM public.identities
+-- WHERE provider = 'google' AND provider_subject = :provider_subject;
+-- -- Clear lookup GUCs and pin resolved (or newly generated) user_id:
+-- SELECT set_config('app.oidc_provider', '', true);
+-- SELECT set_config('app.oidc_provider_subject', '', true);
+-- SELECT set_config('app.current_user_id', :user_id::text, true);
+-- -- Enforce ADR-003 max 5 concurrent active sessions per user before inserting session:
+-- SELECT COUNT(*) FROM public.sessions
+-- WHERE user_id = :user_id AND revoked_at IS NULL AND absolute_expires_at > now();
+-- COMMIT;
+
+-- =============================================================================
+-- Pattern 3: Atomic Refresh Token Rotation & Reuse Detection (SEC-07 / TC-SEC-42)
+-- =============================================================================
+-- Because POST /v1/auth/refresh receives only the opaque refresh_token (never user_id),
+-- the transaction first resolves user_id via the SELECT-only hash lookup policy, clears
+-- `app.refresh_token_hash`, pins `app.current_user_id`, and invokes the SECURITY INVOKER
+-- rotation function (which locks sessions -> refresh_tokens FOR UPDATE):
+--
+-- BEGIN;
+-- SELECT set_config('app.refresh_token_hash', :presented_token_hash, true);
+-- SELECT rt.user_id
+-- FROM public.refresh_tokens AS rt
+-- WHERE rt.token_hash = :presented_token_hash::CHAR(64);
+-- -- Clear hash lookup GUC and pin tenant identity for FORCE RLS writes:
+-- SELECT set_config('app.refresh_token_hash', '', true);
+-- SELECT set_config('app.current_user_id', :resolved_user_id::text, true);
+-- SELECT status, new_token_id, session_id, family_id, user_id, expires_at
+-- FROM public.rotate_refresh_token(
+--     :presented_token_hash,
+--     :new_token_hash,
+--     now() + INTERVAL '30 days'
+-- );
+-- COMMIT;
+--
+-- Underlying transactional steps inside public.rotate_refresh_token(...):
+--   1. Resolve (session_id, user_id) and lock `public.sessions` row FOR UPDATE first
+--      (consistent lock ordering prevents deadlocks with revoke_session).
+--   2. Lock `public.refresh_tokens` row FOR UPDATE.
+--   3. If `used_at IS NOT NULL` (reuse of already-rotated token, including losing race
+--      under concurrent POST /v1/auth/refresh):
+--        - UPDATE public.refresh_tokens SET revoked_at = COALESCE(revoked_at, now())
+--          WHERE family_id = v_token.family_id AND revoked_at IS NULL;
+--        - UPDATE public.sessions SET revoked_at = COALESCE(revoked_at, now())
+--          WHERE id = v_session.id AND revoked_at IS NULL;
+--        - Return status = 'token_reuse_detected' (COMMIT preserves family revocation;
+--          caller logs security audit alert and returns HTTP 401 TOKEN_REUSE_DETECTED).
+--   4. If session or token is revoked/expired, return deterministic rejection status
+--      ('session_revoked', 'token_revoked', 'session_expired', 'token_expired') without
+--      issuing any child token.
+--   5. Otherwise mark current token `used_at = now()`, insert child token with
+--      `parent_id = v_token.id` and `expires_at = LEAST(new_expires_at, session.absolute_expires_at)`,
+--      update `sessions.last_seen_at = now()`, and return status = 'rotated'.
+
+-- =============================================================================
+-- Pattern 4: Session Revocation (Logout)
+-- =============================================================================
+-- BEGIN;
+-- SELECT set_config('app.current_user_id', :authenticated_user_id::text, true);
+-- SELECT public.revoke_session(:session_id);
+-- COMMIT;
