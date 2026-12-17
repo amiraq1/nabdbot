@@ -1,8 +1,28 @@
 # `android/` — عميل أندرويد المستقل (`Kotlin + Jetpack Compose`)
 
-**الحالة:** المرحلة 0 — وثيقة حدود ومسؤوليات فقط (لا يوجد كود تطبيق بعد).  
+**الحالة:** هيكل أولي قابل للبناء (`Static Demo UI Scaffold`) — 5 شاشات تجريبية محلية دون شبكة أو أذونات أو أسرار.  
 **المرجع:** [`docs/PRD-v1.3.md`](../docs/PRD-v1.3.md) (الأقسام `3`, `6.4`, `6.6`, `7`, `13.1`)  
-**نظام التصميم:** اعتماد **Material 3 Expressive** (Jetpack Compose) بهوية نبضية عربية `RTL-First` وفق [`ADR-009`](../docs/adr/ADR-009-material3-expressive-design.md).
+**نظام التصميم:** اعتماد **Material 3 Expressive** (Jetpack Compose) بهوية نبضية عربية `RTL-First` وفق [`ADR-009`](../docs/adr/ADR-009-material3-expressive-design.md) و[`DESIGN.md`](../docs/design/DESIGN.md) و[`onboarding-motion-spec.md`](../docs/design/onboarding-motion-spec.md).
+
+---
+
+## 0. إعدادات البناء الحالية (`Build & SDK Setup`)
+- **المعرف والحزمة (`applicationId` / `namespace`):** `com.amnabd.nabdbot`
+- **اسم التطبيق (`label`):** `Nabdbot`
+- **المستويات الحالية:** `minSdk = 29`, `compileSdk = 34`, `targetSdk = 34` (**مؤقت:** سيُرفع `targetSdk` إلى **`36`** وفق [`ADR-005`](../docs/adr/ADR-005-android-sdk-levels.md) عند ترقية حزمة Android SDK).
+- **المكدس التقني:** Gradle `8.7`, AGP `8.5.2`, Kotlin `2.0.21` مع `org.jetbrains.kotlin.plugin.compose`, Compose BOM `2024.09.03`, `activity-compose 1.9.2`, Material 3.
+- **حالة الأمان الحالية للهيكل التجريبي:** لا يوجد أي كود شبكة، ولا أسرار، ولا أذونات (`<uses-permission>` غير موجود)، ولا `FLAG_SECURE` في هذه المرحلة التجريبية.
+
+### تعليمات البناء (`Build Instructions`)
+1. تأكد من تثبيت **JDK 17** و**Android SDK Platform 34** (`platforms;android-34` و`build-tools;34.0.0`)، وضبط `ANDROID_HOME` (أو `sdk.dir` في `android/local.properties` غير المتتبع في Git).
+2. شغّل البناء من مجلد `android/`:
+   ```bash
+   cd android
+   ./gradlew assembleDebug
+   ```
+   (أو استخدم `gradle assembleDebug` إن لم يتوفر `gradle-wrapper.jar` محلياً بعد).
+3. مخرج التجميع سيكون في:
+   `android/app/build/outputs/apk/debug/app-debug.apk`
 
 ---
 
