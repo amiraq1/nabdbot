@@ -1,7 +1,8 @@
 # `android/` — عميل أندرويد المستقل (`Kotlin + Jetpack Compose`)
 
 **الحالة:** المرحلة 0 — وثيقة حدود ومسؤوليات فقط (لا يوجد كود تطبيق بعد).  
-**المرجع:** [`docs/PRD-v1.3.md`](../docs/PRD-v1.3.md) (الأقسام `3`, `6.4`, `6.6`, `7`, `13.1`)
+**المرجع:** [`docs/PRD-v1.3.md`](../docs/PRD-v1.3.md) (الأقسام `3`, `6.4`, `6.6`, `7`, `13.1`)  
+**نظام التصميم:** اعتماد **Material 3 Expressive** (Jetpack Compose) بهوية نبضية عربية `RTL-First` وفق [`ADR-009`](../docs/adr/ADR-009-material3-expressive-design.md).
 
 ---
 
