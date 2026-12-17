@@ -9,7 +9,7 @@
 ## 0. إعدادات البناء الحالية (`Build & SDK Setup`)
 - **المعرف والحزمة (`applicationId` / `namespace`):** `com.amnabd.nabdbot`
 - **اسم التطبيق (`label`):** `Nabdbot`
-- **المستويات الحالية:** `minSdk = 29`, `compileSdk = 34`, `targetSdk = 34` (**مؤقت:** سيُرفع `targetSdk` إلى **`36`** وفق [`ADR-005`](../docs/adr/ADR-005-android-sdk-levels.md) عند ترقية حزمة Android SDK).
+- **المستويات الحالية:** `minSdk = 29`, `compileSdk = 35`, `targetSdk = 35` (**مؤقت:** سيُرفع `targetSdk` إلى **`36`** وفق [`ADR-005`](../docs/adr/ADR-005-android-sdk-levels.md) عند ترقية حزمة Android SDK).
 - **المكدس التقني:** Gradle `8.7`, AGP `8.5.2`, Kotlin `2.0.21` مع `org.jetbrains.kotlin.plugin.compose`, Compose BOM `2024.09.03`, `activity-compose 1.9.2`, Material 3.
 - **حالة الأمان الحالية للهيكل التجريبي:** لا يوجد أي كود شبكة، ولا أسرار، ولا أذونات (`<uses-permission>` غير موجود)، ولا `FLAG_SECURE` في هذه المرحلة التجريبية.
 

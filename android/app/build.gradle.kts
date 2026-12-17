@@ -6,15 +6,15 @@ plugins {
 
 android {
     namespace = "com.amnabd.nabdbot"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.amnabd.nabdbot"
         minSdk = 29
-        // Temporary targetSdk 34; ADR-005 targetSdk 36 will be applied with SDK upgrade.
-        targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        // Temporary targetSdk 35; ADR-005 targetSdk 36 will be applied with SDK upgrade.
+        targetSdk = 35
+        versionCode = 2
+        versionName = "0.1.1"
 
         vectorDrawables {
             useSupportLibrary = true
