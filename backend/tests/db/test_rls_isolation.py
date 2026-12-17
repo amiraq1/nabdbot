@@ -2,12 +2,13 @@
 
 Covers:
 - TC-SEC-36: Zero rows and denied writes when app.current_user_id is absent/empty/invalid.
-- TC-SEC-37: Table owner (nabdbot_owner) cannot bypass FORCE ROW LEVEL SECURITY
+- TC-SEC-36a: Table owner (nabdbot_owner) cannot bypass FORCE ROW LEVEL SECURITY
   (directly or when switching to nabdbot_app).
-- TC-SEC-38: No context leakage across transactions on the same pooled connection.
-- Cross-user tenant isolation across all sensitive tables.
+- TC-SEC-36b: No context leakage across transactions on the same pooled connection.
+- Cross-user tenant isolation across all sensitive tables and composite FK boundaries.
 - audit_log immutability (no UPDATE/DELETE/TRUNCATE) and nabdbot_audit isolation.
 - tools read-only for app/worker and write-restricted to nabdbot_admin.
+- security_invoker=true view behavioral RLS enforcement.
 """
 
 from __future__ import annotations
@@ -20,10 +21,23 @@ import uuid
 
 import pytest
 
-psycopg = pytest.importorskip(
-    "psycopg",
-    reason="psycopg is required to run PostgreSQL RLS isolation tests",
-)
+
+def _is_strict_db_tests() -> bool:
+    return os.environ.get("NABDBOT_STRICT_DB_TESTS", "").strip() == "1"
+
+
+try:
+    import psycopg
+except ImportError as exc:
+    if _is_strict_db_tests():
+        pytest.fail(
+            f"psycopg is required when NABDBOT_STRICT_DB_TESTS=1: {exc}",
+            pytrace=False,
+        )
+    psycopg = pytest.importorskip(
+        "psycopg",
+        reason="psycopg is required to run PostgreSQL RLS isolation tests",
+    )
 from psycopg import errors as pg_errors  # noqa: E402
 
 
@@ -49,6 +63,8 @@ EXPECTED_ROLES = (
 def _get_dsn(env_var: str) -> str:
     value = os.environ.get(env_var, "").strip()
     if not value:
+        if _is_strict_db_tests():
+            pytest.fail(f"{env_var} is required when NABDBOT_STRICT_DB_TESTS=1")
         pytest.skip(f"{env_var} is not set; skipping live PostgreSQL RLS tests")
     return value
 
@@ -71,7 +87,24 @@ def _set_local_user(cur: psycopg.Cursor, user_id: uuid.UUID | str) -> None:
 def seeded_tenants() -> Iterator[dict[str, dict[str, uuid.UUID]]]:
     """Create two isolated users and one full graph of records each via owner role."""
     owner_dsn = _get_dsn("NABDBOT_TEST_OWNER_DSN")
+    admin_dsn = _get_dsn("NABDBOT_TEST_ADMIN_DSN")
     tenants: dict[str, dict[str, uuid.UUID]] = {}
+
+    created_web_fetch = False
+    with psycopg.connect(admin_dsn, autocommit=False) as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO public.tools (
+                        name, min_scope, allowed_modes, requires_approval, is_enabled, schema_version
+                    )
+                    VALUES ('web_fetch', 'P0', ARRAY['execute']::TEXT[], true, true, 1)
+                    ON CONFLICT (name) DO NOTHING
+                    RETURNING name
+                    """
+                )
+                created_web_fetch = cur.fetchone() is not None
 
     for label in ("a", "b"):
         uid = uuid.uuid4()
@@ -201,10 +234,15 @@ def seeded_tenants() -> Iterator[dict[str, dict[str, uuid.UUID]]]:
                     with conn.cursor() as cur:
                         _set_local_user(cur, uid)
                         cur.execute("DELETE FROM public.users WHERE id = %s", (uid,))
+        if created_web_fetch:
+            with psycopg.connect(admin_dsn, autocommit=False) as conn:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM public.tools WHERE name = 'web_fetch'")
 
 
 def test_roles_and_rls_metadata_hardening() -> None:
-    """TC-SEC-36/37: Verify least-privilege role flags, FORCE RLS, and safe views/functions."""
+    """TC-SEC-36/36a: Verify least-privilege role flags, FORCE RLS, and safe views/functions."""
     with _connect("NABDBOT_TEST_APP_DSN") as conn:
         with conn.transaction():
             with conn.cursor() as cur:
@@ -331,10 +369,10 @@ def test_tc_sec_36_no_identity_returns_zero_rows_and_denies_writes(
                     cur.execute("SELECT COUNT(*) FROM public.conversations")
 
 
-def test_tc_sec_37_table_owner_cannot_bypass_force_rls_and_role_switch(
+def test_tc_sec_36a_table_owner_cannot_bypass_force_rls_and_role_switch(
     seeded_tenants: dict[str, dict[str, uuid.UUID]],
 ) -> None:
-    """TC-SEC-37: Table owner (nabdbot_owner) obeys FORCE RLS and cannot bypass when switching roles."""
+    """TC-SEC-36a: Table owner (nabdbot_owner) obeys FORCE RLS and cannot bypass when switching roles."""
     user_a = seeded_tenants["a"]
     user_b = seeded_tenants["b"]
 
@@ -399,11 +437,11 @@ def test_tc_sec_37_table_owner_cannot_bypass_force_rls_and_role_switch(
     "env_var",
     ["NABDBOT_TEST_APP_DSN", "NABDBOT_TEST_WORKER_DSN"],
 )
-def test_tc_sec_38_no_context_leakage_across_transactions_on_same_connection(
+def test_tc_sec_36b_no_context_leakage_across_transactions_on_same_connection(
     env_var: str,
     seeded_tenants: dict[str, dict[str, uuid.UUID]],
 ) -> None:
-    """TC-SEC-38: SET LOCAL / set_config(..., true) does not leak between transactions on one connection."""
+    """TC-SEC-36b: SET LOCAL / set_config(..., true) does not leak between transactions on one connection."""
     user_a = seeded_tenants["a"]
     user_b = seeded_tenants["b"]
 
@@ -790,3 +828,285 @@ def test_core_table_constraints(
                         """,
                         (user_a["user_id"],),
                     )
+
+
+@pytest.mark.parametrize(
+    "env_var",
+    ["NABDBOT_TEST_APP_DSN", "NABDBOT_TEST_WORKER_DSN"],
+)
+def test_composite_fk_prevents_cross_tenant_reference(
+    env_var: str,
+    seeded_tenants: dict[str, dict[str, uuid.UUID]],
+) -> None:
+    """PR1-01: Composite FKs block user B from referencing user A's conversation or run; null run_id remains valid."""
+    user_a = seeded_tenants["a"]
+    user_b = seeded_tenants["b"]
+
+    with _connect(env_var) as conn:
+        # User B cannot create an agent_run referencing User A's conversation
+        with pytest.raises(pg_errors.ForeignKeyViolation):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _set_local_user(cur, user_b["user_id"])
+                    cur.execute(
+                        """
+                        INSERT INTO public.agent_runs (conversation_id, user_id, mode, status)
+                        VALUES (%s, %s, 'execute', 'queued')
+                        """,
+                        (user_a["conversation_id"], user_b["user_id"]),
+                    )
+
+        # User B cannot create a message referencing User A's conversation
+        with pytest.raises(pg_errors.ForeignKeyViolation):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _set_local_user(cur, user_b["user_id"])
+                    cur.execute(
+                        """
+                        INSERT INTO public.messages (conversation_id, user_id, role, mode, content, run_id)
+                        VALUES (%s, %s, 'user', 'discussion', 'Cross-tenant conv', NULL)
+                        """,
+                        (user_a["conversation_id"], user_b["user_id"]),
+                    )
+
+        # User B cannot create a message in own conversation referencing User A's run_id
+        with pytest.raises(pg_errors.ForeignKeyViolation):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _set_local_user(cur, user_b["user_id"])
+                    cur.execute(
+                        """
+                        INSERT INTO public.messages (conversation_id, user_id, role, mode, content, run_id)
+                        VALUES (%s, %s, 'user', 'execute', 'Cross-tenant run', %s)
+                        """,
+                        (user_b["conversation_id"], user_b["user_id"], user_a["run_id"]),
+                    )
+
+        # User B cannot create an approval referencing User A's run_id
+        with pytest.raises(pg_errors.ForeignKeyViolation):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _set_local_user(cur, user_b["user_id"])
+                    cur.execute(
+                        """
+                        INSERT INTO public.approvals (
+                            run_id, user_id, tool_name, tool_schema_version,
+                            action_hash, idempotency_key, status
+                        )
+                        VALUES (%s, %s, 'web_fetch', 1, %s, %s, 'pending')
+                        """,
+                        (
+                            user_a["run_id"],
+                            user_b["user_id"],
+                            "c" * 64,
+                            f"cross-tenant-run-{uuid.uuid4()}",
+                        ),
+                    )
+
+        # Nullable run_id remains allowed on messages, and deleting an agent_run nulls only run_id
+        with conn.transaction():
+            with conn.cursor() as cur:
+                _set_local_user(cur, user_b["user_id"])
+                cur.execute(
+                    """
+                    INSERT INTO public.messages (conversation_id, user_id, role, mode, content, run_id)
+                    VALUES (%s, %s, 'user', 'discussion', 'Message without run', NULL)
+                    RETURNING id, run_id
+                    """,
+                    (user_b["conversation_id"], user_b["user_id"]),
+                )
+                msg_null_id, msg_run_id = cur.fetchone()
+                assert msg_null_id is not None
+                assert msg_run_id is None
+
+                temp_run_id = uuid.uuid4()
+                cur.execute(
+                    """
+                    INSERT INTO public.agent_runs (id, conversation_id, user_id, mode, status)
+                    VALUES (%s, %s, %s, 'execute', 'queued')
+                    """,
+                    (temp_run_id, user_b["conversation_id"], user_b["user_id"]),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO public.messages (conversation_id, user_id, role, mode, content, run_id)
+                    VALUES (%s, %s, 'assistant', 'execute', 'Message with temp run', %s)
+                    RETURNING id
+                    """,
+                    (user_b["conversation_id"], user_b["user_id"], temp_run_id),
+                )
+                temp_msg_id = cur.fetchone()[0]
+
+                cur.execute("DELETE FROM public.agent_runs WHERE id = %s", (temp_run_id,))
+                cur.execute(
+                    "SELECT user_id, run_id FROM public.messages WHERE id = %s",
+                    (temp_msg_id,),
+                )
+                assert cur.fetchone() == (user_b["user_id"], None)
+
+                cur.execute(
+                    "DELETE FROM public.messages WHERE id IN (%s, %s)",
+                    (msg_null_id, temp_msg_id),
+                )
+
+
+def test_worker_users_table_select_only(
+    seeded_tenants: dict[str, dict[str, uuid.UUID]],
+) -> None:
+    """PR1-04: nabdbot_worker has SELECT-only privileges on public.users (no INSERT/UPDATE/DELETE)."""
+    user_a = seeded_tenants["a"]
+
+    with _connect("NABDBOT_TEST_WORKER_DSN") as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute("SELECT id FROM public.users")
+                assert [row[0] for row in cur.fetchall()] == [user_a["user_id"]]
+
+        new_uid = uuid.uuid4()
+        with pytest.raises(pg_errors.InsufficientPrivilege):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _set_local_user(cur, new_uid)
+                    cur.execute(
+                        """
+                        INSERT INTO public.users (id, primary_email, display_name)
+                        VALUES (%s, %s, 'Worker Blocked')
+                        """,
+                        (new_uid, f"blocked-{new_uid}@example.invalid"),
+                    )
+
+        with pytest.raises(pg_errors.InsufficientPrivilege):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _set_local_user(cur, user_a["user_id"])
+                    cur.execute(
+                        "UPDATE public.users SET display_name = 'Hijacked' WHERE id = %s",
+                        (user_a["user_id"],),
+                    )
+
+        with pytest.raises(pg_errors.InsufficientPrivilege):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _set_local_user(cur, user_a["user_id"])
+                    cur.execute(
+                        "DELETE FROM public.users WHERE id = %s",
+                        (user_a["user_id"],),
+                    )
+
+
+def test_approvals_tool_fk_action_hash_and_scoped_idempotency(
+    seeded_tenants: dict[str, dict[str, uuid.UUID]],
+) -> None:
+    """PR1-04: approvals enforces FK to tools(name), lowercase sha256 action_hash, and (user_id, idempotency_key)."""
+    user_a = seeded_tenants["a"]
+    user_b = seeded_tenants["b"]
+
+    with _connect("NABDBOT_TEST_APP_DSN") as conn:
+        # Unregistered tool_name must fail FK to public.tools(name)
+        with pytest.raises(pg_errors.ForeignKeyViolation):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _set_local_user(cur, user_a["user_id"])
+                    cur.execute(
+                        """
+                        INSERT INTO public.approvals (
+                            run_id, user_id, tool_name, tool_schema_version,
+                            action_hash, idempotency_key, status
+                        )
+                        VALUES (%s, %s, 'shell_exec', 1, %s, %s, 'pending')
+                        """,
+                        (
+                            user_a["run_id"],
+                            user_a["user_id"],
+                            "d" * 64,
+                            f"bad-tool-{uuid.uuid4()}",
+                        ),
+                    )
+
+        # Invalid action_hash formats must fail CHECK constraint
+        for bad_hash in ("A" * 64, "g" * 64, "abcd"):
+            with pytest.raises(pg_errors.CheckViolation):
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        _set_local_user(cur, user_a["user_id"])
+                        cur.execute(
+                            """
+                            INSERT INTO public.approvals (
+                                run_id, user_id, tool_name, tool_schema_version,
+                                action_hash, idempotency_key, status
+                            )
+                            VALUES (%s, %s, 'web_fetch', 1, %s, %s, 'pending')
+                            """,
+                            (
+                                user_a["run_id"],
+                                user_a["user_id"],
+                                bad_hash,
+                                f"bad-hash-{uuid.uuid4()}",
+                            ),
+                        )
+
+        # Different user (User B) can reuse the same idempotency_key string as User A
+        shared_idem_key = f"approval-key-{user_a['user_id']}"
+        with conn.transaction():
+            with conn.cursor() as cur:
+                _set_local_user(cur, user_b["user_id"])
+                cur.execute(
+                    """
+                    INSERT INTO public.approvals (
+                        run_id, user_id, tool_name, tool_schema_version,
+                        action_hash, idempotency_key, status
+                    )
+                    VALUES (%s, %s, 'web_fetch', 1, %s, %s, 'pending')
+                    RETURNING id
+                    """,
+                    (user_b["run_id"], user_b["user_id"], "e" * 64, shared_idem_key),
+                )
+                created_id = cur.fetchone()[0]
+                cur.execute("DELETE FROM public.approvals WHERE id = %s", (created_id,))
+
+
+class _IntentionalRollback(Exception):
+    pass
+
+
+def test_security_invoker_temp_view_enforces_rls_with_rollback(
+    seeded_tenants: dict[str, dict[str, uuid.UUID]],
+) -> None:
+    """PR1-05: A temporary security_invoker=true view inside a rolled-back transaction enforces RLS for app role."""
+    user_a = seeded_tenants["a"]
+    user_b = seeded_tenants["b"]
+
+    with _connect("NABDBOT_TEST_APP_DSN") as conn:
+        try:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        CREATE TEMP VIEW tmp_rls_conversations
+                        WITH (security_invoker = true) AS
+                        SELECT id, user_id, title
+                        FROM public.conversations
+                        """
+                    )
+
+                    _set_local_user(cur, user_a["user_id"])
+                    cur.execute("SELECT id FROM tmp_rls_conversations")
+                    assert [row[0] for row in cur.fetchall()] == [user_a["conversation_id"]]
+
+                    _set_local_user(cur, user_b["user_id"])
+                    cur.execute("SELECT id FROM tmp_rls_conversations")
+                    assert [row[0] for row in cur.fetchall()] == [user_b["conversation_id"]]
+
+                    _set_local_user(cur, "")
+                    cur.execute("SELECT id FROM tmp_rls_conversations")
+                    assert cur.fetchall() == []
+
+                    raise _IntentionalRollback()
+        except _IntentionalRollback:
+            pass
+
+        with pytest.raises(pg_errors.UndefinedTable):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id FROM tmp_rls_conversations")

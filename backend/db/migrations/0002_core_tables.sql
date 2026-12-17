@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS public.conversations (
     archived_at TIMESTAMPTZ,
     deleted_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_conversations_id_user_id UNIQUE (id, user_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_conversations_user_updated
@@ -41,7 +42,7 @@ CREATE INDEX IF NOT EXISTS idx_conversations_user_updated
 
 CREATE TABLE IF NOT EXISTS public.agent_runs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    conversation_id UUID NOT NULL REFERENCES public.conversations(id) ON DELETE CASCADE,
+    conversation_id UUID NOT NULL,
     user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
     mode TEXT NOT NULL
         CONSTRAINT chk_agent_runs_mode CHECK (mode IN ('discussion', 'execute')),
@@ -63,7 +64,12 @@ CREATE TABLE IF NOT EXISTS public.agent_runs (
     last_resumed_at TIMESTAMPTZ,
     error_code TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    finished_at TIMESTAMPTZ
+    finished_at TIMESTAMPTZ,
+    CONSTRAINT uq_agent_runs_id_user_id UNIQUE (id, user_id),
+    CONSTRAINT fk_agent_runs_conversation_user
+        FOREIGN KEY (conversation_id, user_id)
+        REFERENCES public.conversations(id, user_id)
+        ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_agent_runs_user_status
@@ -74,15 +80,23 @@ CREATE INDEX IF NOT EXISTS idx_agent_runs_conversation_created
 
 CREATE TABLE IF NOT EXISTS public.messages (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    conversation_id UUID NOT NULL REFERENCES public.conversations(id) ON DELETE CASCADE,
+    conversation_id UUID NOT NULL,
     user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
     role TEXT NOT NULL
         CONSTRAINT chk_messages_role CHECK (role IN ('user', 'assistant', 'system_notice')),
     mode TEXT NOT NULL
         CONSTRAINT chk_messages_mode CHECK (mode IN ('discussion', 'execute')),
     content TEXT NOT NULL,
-    run_id UUID NULL REFERENCES public.agent_runs(id) ON DELETE SET NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    run_id UUID NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT fk_messages_conversation_user
+        FOREIGN KEY (conversation_id, user_id)
+        REFERENCES public.conversations(id, user_id)
+        ON DELETE CASCADE,
+    CONSTRAINT fk_messages_run_user
+        FOREIGN KEY (run_id, user_id)
+        REFERENCES public.agent_runs(id, user_id)
+        ON DELETE SET NULL (run_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_created
@@ -91,18 +105,35 @@ CREATE INDEX IF NOT EXISTS idx_messages_conversation_created
 CREATE INDEX IF NOT EXISTS idx_messages_user_created
     ON public.messages (user_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS public.tools (
+    name TEXT PRIMARY KEY,
+    min_scope TEXT NOT NULL
+        CONSTRAINT chk_tools_min_scope CHECK (min_scope IN ('P0', 'P1')),
+    allowed_modes TEXT[] NOT NULL DEFAULT ARRAY['execute']::TEXT[]
+        CONSTRAINT chk_tools_allowed_modes CHECK (
+            allowed_modes <@ ARRAY['discussion', 'execute']::TEXT[]
+        ),
+    requires_approval BOOLEAN NOT NULL DEFAULT true,
+    is_enabled BOOLEAN NOT NULL DEFAULT true,
+    schema_version INTEGER NOT NULL DEFAULT 1
+        CONSTRAINT chk_tools_schema_version CHECK (schema_version > 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS public.approvals (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    run_id UUID NOT NULL REFERENCES public.agent_runs(id) ON DELETE CASCADE,
+    run_id UUID NOT NULL,
     -- FK to run_steps is attached when run_steps is introduced in the orchestration migration.
     step_id UUID NULL,
     user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
-    tool_name TEXT NOT NULL,
+    tool_name TEXT NOT NULL REFERENCES public.tools(name),
     tool_schema_version INTEGER NOT NULL DEFAULT 1
         CONSTRAINT chk_approvals_tool_schema_version CHECK (tool_schema_version > 0),
     connector_account_id TEXT NULL,
     destination TEXT NULL,
-    action_hash CHAR(64) NOT NULL,
+    action_hash CHAR(64) NOT NULL
+        CONSTRAINT chk_approvals_action_hash CHECK (action_hash ~ '^[0-9a-f]{64}$'),
     idempotency_key TEXT NOT NULL,
     approved_payload_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
     summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -114,7 +145,11 @@ CREATE TABLE IF NOT EXISTS public.approvals (
     decided_at TIMESTAMPTZ,
     consumed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT uq_approvals_idempotency_key UNIQUE (idempotency_key),
+    CONSTRAINT uq_approvals_user_idempotency_key UNIQUE (user_id, idempotency_key),
+    CONSTRAINT fk_approvals_run_user
+        FOREIGN KEY (run_id, user_id)
+        REFERENCES public.agent_runs(id, user_id)
+        ON DELETE CASCADE,
     CONSTRAINT chk_approvals_ttl CHECK (
         expires_at > created_at AND expires_at <= created_at + INTERVAL '300 seconds'
     )
@@ -144,22 +179,6 @@ CREATE TABLE IF NOT EXISTS public.memories (
 
 CREATE INDEX IF NOT EXISTS idx_memories_user_status_updated
     ON public.memories (user_id, status, updated_at DESC);
-
-CREATE TABLE IF NOT EXISTS public.tools (
-    name TEXT PRIMARY KEY,
-    min_scope TEXT NOT NULL
-        CONSTRAINT chk_tools_min_scope CHECK (min_scope IN ('P0', 'P1')),
-    allowed_modes TEXT[] NOT NULL DEFAULT ARRAY['execute']::TEXT[]
-        CONSTRAINT chk_tools_allowed_modes CHECK (
-            allowed_modes <@ ARRAY['discussion', 'execute']::TEXT[]
-        ),
-    requires_approval BOOLEAN NOT NULL DEFAULT true,
-    is_enabled BOOLEAN NOT NULL DEFAULT true,
-    schema_version INTEGER NOT NULL DEFAULT 1
-        CONSTRAINT chk_tools_schema_version CHECK (schema_version > 0),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
 
 CREATE TABLE IF NOT EXISTS public.audit_log (
     id BIGSERIAL PRIMARY KEY,

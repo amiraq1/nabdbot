@@ -151,9 +151,17 @@ FROM PUBLIC, nabdbot_app, nabdbot_worker, nabdbot_audit, nabdbot_admin;
 REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.audit_log
 FROM PUBLIC, nabdbot_owner, nabdbot_app, nabdbot_worker, nabdbot_audit, nabdbot_admin;
 
--- User-owned tables: app & worker get CRUD (strictly confined by FORCE RLS)
+-- users: app gets CRUD (strictly confined by FORCE RLS); worker gets SELECT only
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
-    public.users,
+    public.users
+TO nabdbot_app;
+
+GRANT SELECT ON TABLE
+    public.users
+TO nabdbot_worker;
+
+-- User-owned operational tables: app & worker get CRUD (strictly confined by FORCE RLS)
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
     public.conversations,
     public.messages,
     public.agent_runs,

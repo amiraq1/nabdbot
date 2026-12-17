@@ -1,6 +1,6 @@
 # أمان قاعدة البيانات والهجرات (`PR-1` — `SEC-01`)
 
-تُطبّق هذه الهجرات عزل البيانات الصلب (`FORCE ROW LEVEL SECURITY`) وفصل الأدوار في PostgreSQL وفق [`docs/PRD-v1.3.md`](../../docs/PRD-v1.3.md) (الأقسام `6.1`، `6.5`، `8`، و`TC-SEC-36..38`).
+تُطبّق هذه الهجرات عزل البيانات الصلب (`FORCE ROW LEVEL SECURITY`) وفصل الأدوار في PostgreSQL وفق [`docs/PRD-v1.3.md`](../../docs/PRD-v1.3.md) (الأقسام `6.1`، `6.5`، `8`، و`TC-SEC-36` بما يشمل المعرّفات الفرعية `TC-SEC-36a` و`TC-SEC-36b`؛ بينما تخص `TC-SEC-37` و`TC-SEC-38` في الـ PRD الموافقات الذرية و`Egress` على الترتيب).
 
 ---
 
@@ -22,9 +22,11 @@
 | :--- | :--- | :--- |
 | **`nabdbot_owner`** | مالك الجداول ومنفذ الهجرات | يملك الجداول، `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. لا يتجاوز RLS بسبب `FORCE ROW LEVEL SECURITY`. |
 | **`nabdbot_app`** | دور تطبيق الخادم (FastAPI) | `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. وصول مقيد بـ RLS للجداول المملوكة للمستخدم، `SELECT` فقط على `tools`، و`INSERT`/`SELECT` على `audit_log` (ممنوع `UPDATE`/`DELETE`/`TRUNCATE`). |
-| **`nabdbot_worker`** | دور العامل غير المتزامن | `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. نفس حدود العزل الإلزامية قبل معالجة بيانات أي مستخدم. |
+| **`nabdbot_worker`** | دور العامل غير المتزامن | `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. نفس حدود العزل الإلزامية قبل معالجة بيانات أي مستخدم، مع حصر صلاحيته على `SELECT` فقط على جدول `users` (بلا `INSERT`/`UPDATE`/`DELETE`). |
 | **`nabdbot_audit`** | دور التدقيق والمراجعة | `INSERT` و`SELECT` على `audit_log` فقط؛ ممنوع عليه `UPDATE`/`DELETE`/`TRUNCATE`، وبلا أي صلاحية على جداول المستخدمين أو `tools`. |
 | **`nabdbot_admin`** | الدور الإداري للأدوات | `SELECT`/`INSERT`/`UPDATE`/`DELETE` على `tools` فقط؛ بلا أي صلاحية على جداول المستخدمين أو `audit_log`. |
+
+> **الأسماء المرجعية المعتمدة للأدوار (`Canonical Role Naming`):** تعد أسماء `nabdbot_owner` و`nabdbot_app` و`nabdbot_worker` و`nabdbot_audit` و`nabdbot_admin` هي الأسماء الرسمية المعتمدة في قاعدة البيانات والهجرات والاختبارات (مقابل الأسماء التصورية السابقة في وثائق التصميم مثل `db_owner` و`app_user` و`admin_role` و`audit_reader`/`audit_admin`).
 
 ---
 
@@ -63,3 +65,5 @@
 ```bash
 ./backend/tests/db/run_local.sh
 ```
+
+عند ضبط `NABDBOT_STRICT_DB_TESTS=1` (كما في CI)، يفشل التشغيل صراحةً (`exit 1` / `pytest.fail`) بدلاً من التخطي إذا كان `docker` أو `pytest` أو `psycopg` أو أي من متغيرات `NABDBOT_TEST_*_DSN` المطلوبة مفقوداً.

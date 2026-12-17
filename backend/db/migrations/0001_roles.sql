@@ -45,4 +45,6 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE, CREATE ON SCHEMA public TO nabdbot_owner;
 GRANT USAGE ON SCHEMA public TO nabdbot_app, nabdbot_worker, nabdbot_audit, nabdbot_admin;
 
+ALTER DEFAULT PRIVILEGES FOR ROLE nabdbot_owner REVOKE ALL ON TABLES FROM PUBLIC;
+
 COMMIT;

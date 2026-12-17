@@ -11,6 +11,7 @@ PG_DB="nabdbot_test"
 PG_SUPERUSER="nabdbot_bootstrap"
 CONTAINER_NAME="nabdbot-pg-rls-test-$$"
 CONTAINER_STARTED=0
+STRICT_MODE="${NABDBOT_STRICT_DB_TESTS:-0}"
 
 cleanup() {
     if [[ "${CONTAINER_STARTED}" -eq 1 ]]; then
@@ -47,12 +48,20 @@ run_pytest() {
     elif command -v pytest >/dev/null 2>&1; then
         pytest -v "${TEST_FILE}"
     else
+        if [[ "${STRICT_MODE}" == "1" ]]; then
+            echo "[run_local] pytest is not installed and NABDBOT_STRICT_DB_TESTS=1; failing." >&2
+            exit 1
+        fi
         echo "[run_local] pytest is not installed; skipping test execution (install packages externally)." >&2
         exit 0
     fi
 }
 
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    if [[ "${STRICT_MODE}" == "1" ]]; then
+        echo "[run_local] Docker is not available or daemon is not running and NABDBOT_STRICT_DB_TESTS=1; failing." >&2
+        exit 1
+    fi
     echo "[run_local] Docker is not available or daemon is not running; skipping local PostgreSQL container." >&2
     run_pytest
     exit $?
