@@ -8,6 +8,7 @@ TEST_DIR="${REPO_ROOT}/backend/tests/db"
 TEST_FILES=(
     "${TEST_DIR}/test_rls_isolation.py"
     "${TEST_DIR}/test_auth_sessions.py"
+    "${TEST_DIR}/test_approvals_gateway.py"
 )
 
 PG_IMAGE="${NABDBOT_PG_IMAGE:-postgres:16-alpine}"
@@ -106,7 +107,8 @@ for sql_file in \
     "${MIGRATIONS_DIR}/0001_roles.sql" \
     "${MIGRATIONS_DIR}/0002_core_tables.sql" \
     "${MIGRATIONS_DIR}/0003_rls.sql" \
-    "${MIGRATIONS_DIR}/0004_auth_sessions.sql"; do
+    "${MIGRATIONS_DIR}/0004_auth_sessions.sql" \
+    "${MIGRATIONS_DIR}/0005_approvals_gateway.sql"; do
     docker exec -i "${CONTAINER_NAME}" \
         psql -v ON_ERROR_STOP=1 -U "${PG_SUPERUSER}" -d "${PG_DB}" < "${sql_file}"
 done
