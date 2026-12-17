@@ -218,6 +218,64 @@ jobs:
 
           python -m pytest -v backend/tests/db/test_rls_isolation.py backend/tests/db/test_auth_sessions.py backend/tests/db/test_approvals_gateway.py
 
+  python-unit-tests:
+    name: Python Unit Tests (Pure Stdlib, Strict)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run pure-stdlib egress/SSRF unit tests (no pip deps, strict)
+        env:
+          PYTHONPATH: backend
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B - <<'PY'
+          import ast
+          import sys
+          import unittest
+          from pathlib import Path
+
+          stdlib = sys.stdlib_module_names
+          targets = sorted(Path("backend/app/egress").glob("*.py")) + [
+              Path("backend/tests/test_egress_policy.py")
+          ]
+          assert targets, "No target Python files found for stdlib verification"
+          for py_file in targets:
+              tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          root = alias.name.split(".")[0]
+                          if root not in stdlib and root != "app":
+                              raise SystemExit(f"Non-stdlib import {alias.name!r} in {py_file}")
+                  elif isinstance(node, ast.ImportFrom):
+                      if node.level == 0 and node.module:
+                          root = node.module.split(".")[0]
+                          if root not in stdlib and root != "app":
+                              raise SystemExit(f"Non-stdlib import {node.module!r} in {py_file}")
+
+          suite = unittest.defaultTestLoader.discover(
+              start_dir="backend/tests",
+              pattern="test_*.py",
+              top_level_dir="backend/tests",
+          )
+          runner = unittest.TextTestRunner(verbosity=2)
+          result = runner.run(suite)
+          if result.testsRun == 0:
+              raise SystemExit("Strict unit test failure: zero tests executed")
+          if result.skipped:
+              raise SystemExit(f"Strict unit test failure: skipped tests not allowed ({len(result.skipped)})")
+          if not result.wasSuccessful():
+              raise SystemExit(1)
+          print(f"Strict pure-stdlib unit tests passed: {result.testsRun} tests.")
+          PY
+
 # Phase 1+ gates to be enabled alongside application code (PRD-v1.3.md Section 11.2):
 # - API Security test suite (TC-SEC-01..48)
 # - SCA dependency scan, APK static check, SBOM generation, and isolated signed release
