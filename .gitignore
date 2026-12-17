@@ -95,3 +95,7 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+android/.gradle/
+android/app/build/
+android/build/
