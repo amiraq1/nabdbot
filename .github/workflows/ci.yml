@@ -188,7 +188,8 @@ jobs:
             backend/db/migrations/0001_roles.sql \
             backend/db/migrations/0002_core_tables.sql \
             backend/db/migrations/0003_rls.sql \
-            backend/db/migrations/0004_auth_sessions.sql; do
+            backend/db/migrations/0004_auth_sessions.sql \
+            backend/db/migrations/0005_approvals_gateway.sql; do
             psql -v ON_ERROR_STOP=1 -h "${PG_HOST}" -p "${PG_PORT}" -U "${PG_SUPERUSER}" -d "${PG_DB}" -f "${sql_file}"
           done
 
@@ -215,7 +216,7 @@ jobs:
           export NABDBOT_TEST_AUDIT_DSN="postgresql://nabdbot_test_audit:${AUDIT_PASS}@${PG_HOST}:${PG_PORT}/${PG_DB}"
           export NABDBOT_TEST_ADMIN_DSN="postgresql://nabdbot_test_admin:${ADMIN_PASS}@${PG_HOST}:${PG_PORT}/${PG_DB}"
 
-          python -m pytest -v backend/tests/db/test_rls_isolation.py backend/tests/db/test_auth_sessions.py
+          python -m pytest -v backend/tests/db/test_rls_isolation.py backend/tests/db/test_auth_sessions.py backend/tests/db/test_approvals_gateway.py
 
 # Phase 1+ gates to be enabled alongside application code (PRD-v1.3.md Section 11.2):
 # - API Security test suite (TC-SEC-01..48)
