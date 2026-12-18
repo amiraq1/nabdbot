@@ -185,7 +185,8 @@ object NabdbotApi {
         token: String,
         conversationId: String,
         content: String,
-        mode: String = "discussion"
+        mode: String = "discussion",
+        providerKey: String = ""
     ): Result<ChatReply> = withContext(Dispatchers.IO) {
         try {
             requireValidBaseUrl(baseUrl)
@@ -197,6 +198,10 @@ object NabdbotApi {
                 conn.requestMethod = "POST"
                 conn.doOutput = true
                 conn.applyCommon(token)
+                val trimmedProviderKey = providerKey.trim()
+                if (trimmedProviderKey.isNotEmpty()) {
+                    conn.setRequestProperty("X-Provider-Key", trimmedProviderKey)
+                }
                 conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 val body = buildString {
                     append("{\"content\":")

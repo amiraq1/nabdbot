@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import io
 import json
+import logging
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import httpx
 from fastapi.testclient import TestClient
@@ -46,9 +49,15 @@ class _FakeGateway:
         messages: list[dict[str, str]],
         mode: str,
         request_id: str | None = None,
+        provider_key: str | None = None,
     ) -> GatewayResult:
         self.calls.append(
-            {"messages": list(messages), "mode": mode, "request_id": request_id}
+            {
+                "messages": list(messages),
+                "mode": mode,
+                "request_id": request_id,
+                "provider_key": provider_key,
+            }
         )
         last_content = messages[-1]["content"] if messages else ""
         return GatewayResult(
@@ -441,6 +450,173 @@ class TestBackendSlice1API(unittest.TestCase):
             with self.assertRaises(TimingsValidationError):
                 create_app(timings_path=p3)
 
+    def test_provider_key_header_used_for_nomask_call_without_echo_or_storage(self) -> None:
+        timings = load_timings(TIMINGS_FILE)
+        provider_key = "test-provider-key"
+        env_key = "pk-env-should-not-be-used"
+        captured_requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_requests.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "model": "solar-mini-4-5",
+                    "choices": [{"message": {"content": "header key reply"}}],
+                    "usage": {"total_tokens": 7},
+                },
+            )
+
+        settings = self._make_settings(
+            dev_bearer_token="tok-byok", nomask_api_key=env_key
+        )
+        store = InMemoryStore()
+        gateway = ModelGateway(
+            settings,
+            timings,
+            transport=httpx.MockTransport(handler),
+        )
+        app = create_app(settings=settings, store=store, gateway=gateway)
+        headers = {"Authorization": "Bearer tok-byok"}
+
+        log_stream = io.StringIO()
+        log_handler = logging.StreamHandler(log_stream)
+        root_logger = logging.getLogger()
+        previous_level = root_logger.level
+        root_logger.addHandler(log_handler)
+        root_logger.setLevel(logging.DEBUG)
+        try:
+            with TestClient(app) as client:
+                conv_id = client.post(
+                    "/v1/conversations",
+                    json={"title": "BYOK", "default_mode": "discussion"},
+                    headers=headers,
+                ).json()["id"]
+                resp = client.post(
+                    f"/v1/conversations/{conv_id}/messages",
+                    json={"content": "hello"},
+                    headers={**headers, "X-Provider-Key": provider_key},
+                )
+                self.assertEqual(resp.status_code, 201)
+                body = resp.json()
+
+                messages_resp = client.get(
+                    f"/v1/conversations/{conv_id}/messages", headers=headers
+                )
+                self.assertEqual(messages_resp.status_code, 200)
+        finally:
+            root_logger.removeHandler(log_handler)
+            root_logger.setLevel(previous_level)
+
+        self.assertEqual(len(captured_requests), 1)
+        self.assertEqual(
+            captured_requests[0].headers.get("authorization"),
+            f"Bearer {provider_key}",
+        )
+        self.assertNotEqual(
+            captured_requests[0].headers.get("authorization"),
+            f"Bearer {env_key}",
+        )
+        self.assertEqual(body["run"]["status"], "completed")
+        self.assertEqual(body["assistant_message"]["provider"], NOMASK_PROVIDER)
+        self.assertEqual(body["assistant_message"]["content"], "header key reply")
+
+        # The per-request key must never be echoed or persisted in logs/store.
+        self.assertNotIn(provider_key, resp.text)
+        self.assertNotIn(provider_key, str(resp.headers))
+        self.assertNotIn(provider_key, messages_resp.text)
+        self.assertNotIn(provider_key, log_stream.getvalue())
+        events = store.list_run_events(
+            user_id=settings.dev_user_id, run_id=body["run"]["id"]
+        )
+        assert events is not None
+        self.assertNotIn(
+            provider_key,
+            json.dumps(
+                [{"type": e.event_type, "payload": e.payload} for e in events],
+                default=str,
+            ),
+        )
+
+    def test_message_without_provider_key_or_env_key_uses_labelled_dev_echo(self) -> None:
+        timings = load_timings(TIMINGS_FILE)
+        called = {"count": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            called["count"] += 1
+            return httpx.Response(500, json={"error": "should not be called"})
+
+        settings = self._make_settings(
+            dev_bearer_token="tok-echo", nomask_api_key=None
+        )
+        gateway = ModelGateway(
+            settings,
+            timings,
+            transport=httpx.MockTransport(handler),
+        )
+        app = create_app(settings=settings, gateway=gateway)
+        headers = {"Authorization": "Bearer tok-echo"}
+        with TestClient(app) as client:
+            conv_id = client.post(
+                "/v1/conversations",
+                json={"title": "Echo", "default_mode": "discussion"},
+                headers=headers,
+            ).json()["id"]
+            resp = client.post(
+                f"/v1/conversations/{conv_id}/messages",
+                json={"content": "echo me"},
+                headers=headers,
+            )
+        self.assertEqual(resp.status_code, 201)
+        body = resp.json()
+        self.assertEqual(called["count"], 0)
+        self.assertEqual(body["run"]["provider"], DEV_ECHO_PROVIDER)
+        self.assertEqual(body["assistant_message"]["provider"], DEV_ECHO_PROVIDER)
+        self.assertEqual(body["assistant_message"]["model"], "dev-echo")
+        self.assertIn("provider=dev-echo", body["assistant_message"]["content"])
+
+    def test_provider_key_header_validation_rejects_invalid_values(self) -> None:
+        fake_gw = _FakeGateway()
+        app = create_app(
+            settings=self._make_settings(dev_bearer_token="tok-invalid"),
+            gateway=fake_gw,
+        )
+        headers = {"Authorization": "Bearer tok-invalid"}
+        with TestClient(app) as client:
+            conv_id = client.post(
+                "/v1/conversations",
+                json={"title": "Validate", "default_mode": "discussion"},
+                headers=headers,
+            ).json()["id"]
+
+            bad_values = [
+                "secret value with space",
+                "x" * 513,
+            ]
+            for bad_value in bad_values:
+                resp = client.post(
+                    f"/v1/conversations/{conv_id}/messages",
+                    json={"content": "hi"},
+                    headers={**headers, "X-Provider-Key": bad_value},
+                )
+                self.assertEqual(resp.status_code, 400)
+                self.assertEqual(resp.json()["error"]["code"], "PROVIDER_KEY_INVALID")
+                self.assertNotIn(bad_value, resp.text)
+
+            # Control characters in the header are rejected too.
+            resp_control = client.post(
+                f"/v1/conversations/{conv_id}/messages",
+                json={"content": "hi"},
+                headers={**headers, "X-Provider-Key": "bad\x01key"},
+            )
+            self.assertEqual(resp_control.status_code, 400)
+            self.assertEqual(
+                resp_control.json()["error"]["code"], "PROVIDER_KEY_INVALID"
+            )
+            self.assertNotIn("bad\x01key", resp_control.text)
+
+        self.assertEqual(fake_gw.calls, [])
+
     def test_model_gateway_nomask_retries_5xx_only_not_4xx(self) -> None:
         timings = load_timings(TIMINGS_FILE)
         settings = self._make_settings(nomask_api_key="test-nomask-key")
@@ -501,6 +677,37 @@ class TestBackendSlice1API(unittest.TestCase):
                 )
             )
         self.assertEqual(attempts_4xx["count"], 1)
+
+    def test_model_gateway_async_client_ignores_proxy_env(self) -> None:
+        timings = load_timings(TIMINGS_FILE)
+        settings = self._make_settings(nomask_api_key="test-nomask-key")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "solar-mini-4-5",
+                    "choices": [{"message": {"content": "nomask ok"}}],
+                },
+            )
+
+        gw = ModelGateway(
+            settings,
+            timings,
+            transport=httpx.MockTransport(handler),
+        )
+        with mock.patch.object(
+            httpx, "AsyncClient", wraps=httpx.AsyncClient
+        ) as async_client_cls:
+            res = asyncio.run(
+                gw.generate_chat_reply(
+                    messages=[{"role": "user", "content": "hi"}],
+                    mode="discussion",
+                )
+            )
+        self.assertEqual(res.content, "nomask ok")
+        self.assertEqual(async_client_cls.call_count, 1)
+        self.assertIs(async_client_cls.call_args.kwargs.get("trust_env"), False)
 
 
 if __name__ == "__main__":

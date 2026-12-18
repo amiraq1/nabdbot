@@ -32,6 +32,32 @@ _TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled", "timed_o
 _FORBIDDEN_TICKET_QUERY_KEYS = frozenset(
     {"ticket", "sse_ticket", "sse-ticket", "x-sse-ticket", "token"}
 )
+_PROVIDER_KEY_HEADER = "x-provider-key"
+_MAX_PROVIDER_KEY_LENGTH = 512
+
+
+def _extract_provider_key(request: Request) -> str | None:
+    values = request.headers.getlist(_PROVIDER_KEY_HEADER)
+    if not values:
+        return None
+    if len(values) != 1:
+        raise APIError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="PROVIDER_KEY_INVALID",
+            message="X-Provider-Key header is invalid.",
+        )
+    value = values[0]
+    if (
+        not value
+        or len(value) > _MAX_PROVIDER_KEY_LENGTH
+        or any(not (0x21 <= ord(ch) <= 0x7E) for ch in value)
+    ):
+        raise APIError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="PROVIDER_KEY_INVALID",
+            message="X-Provider-Key header is invalid.",
+        )
+    return value
 
 
 class CreateConversationRequest(BaseModel):
@@ -385,6 +411,8 @@ def create_app(
                 message="Conversation not found.",
             )
 
+        provider_key = _extract_provider_key(request)
+
         content = payload.content.strip()
         if not content:
             raise APIError(
@@ -452,6 +480,7 @@ def create_app(
                 messages=gateway_messages,
                 mode=effective_mode,
                 request_id=getattr(request.state, "request_id", None),
+                provider_key=provider_key,
             )
         except GatewayError as exc:
             app.state.store.update_run(

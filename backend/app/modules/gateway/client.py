@@ -53,6 +53,7 @@ class ModelGatewayProtocol(Protocol):
         messages: list[dict[str, str]],
         mode: str,
         request_id: str | None = None,
+        provider_key: str | None = None,
     ) -> GatewayResult: ...
 
 
@@ -81,10 +82,20 @@ class ModelGateway:
         messages: list[dict[str, str]],
         mode: str,
         request_id: str | None = None,
+        provider_key: str | None = None,
     ) -> GatewayResult:
-        if self._settings.nomask_api_key is None:
+        effective_key = (
+            provider_key
+            if provider_key is not None
+            else self._settings.nomask_api_key
+        )
+        if effective_key is None:
             return self._dev_echo_reply(messages=messages, mode=mode)
-        return await self._call_nomask(messages=messages, request_id=request_id)
+        return await self._call_nomask(
+            messages=messages,
+            request_id=request_id,
+            api_key=effective_key,
+        )
 
     def _dev_echo_reply(
         self, *, messages: list[dict[str, str]], mode: str
@@ -107,6 +118,7 @@ class ModelGateway:
         *,
         messages: list[dict[str, str]],
         request_id: str | None,
+        api_key: str,
     ) -> GatewayResult:
         gateway_cfg = self._timings.model_gateway
         max_retries = min(gateway_cfg.max_retries, 2)
@@ -115,7 +127,7 @@ class ModelGateway:
         endpoint = f"{self._settings.nomask_base_url.rstrip('/')}/chat/completions"
 
         headers = {
-            "Authorization": f"Bearer {self._settings.nomask_api_key}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         if request_id:
@@ -128,7 +140,9 @@ class ModelGateway:
 
         last_exc: GatewayError | None = None
         async with httpx.AsyncClient(
-            timeout=timeout, transport=self._transport
+            timeout=timeout,
+            transport=self._transport,
+            trust_env=False,
         ) as client:
             for attempt in range(max_retries + 1):
                 try:

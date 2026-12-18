@@ -72,6 +72,7 @@ fun SettingsScreen(
     val backendSettings = remember { BackendSettings(context) }
     var baseUrl by rememberSaveable { mutableStateOf(backendSettings.baseUrl) }
     var devToken by remember { mutableStateOf(backendSettings.devToken) }
+    var providerKey by remember { mutableStateOf(backendSettings.providerKey) }
     var showToken by rememberSaveable { mutableStateOf(false) }
     var isSaving by rememberSaveable { mutableStateOf(false) }
     var isTesting by rememberSaveable { mutableStateOf(false) }
@@ -84,6 +85,7 @@ fun SettingsScreen(
         val current = backendSettings.load()
         baseUrl = current.baseUrl
         devToken = current.devToken
+        providerKey = current.providerKey
     }
 
     var showDeleteDialog by remember { mutableStateOf(false) }
@@ -342,6 +344,36 @@ fun SettingsScreen(
                         .heightIn(min = NabdbotSpacing.minTouchTarget)
                 )
 
+                OutlinedTextField(
+                    value = providerKey,
+                    onValueChange = { providerKey = it },
+                    label = {
+                        Text(
+                            text = if (isRtl) "مفتاح مزوّد الخدمة (اختياري)" else "Provider Key (optional)"
+                        )
+                    },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password
+                    ),
+                    supportingText = {
+                        Text(
+                            text = if (isRtl) {
+                                "يُخزَّن محلياً عبر SharedPreferences بدون تشفير — للتطوير فقط. يُرسَل فقط مع طلبات الرسائل عبر X-Provider-Key ولا يُسجَّل أبداً. اتركه فارغاً لاستخدام افتراضي الخادم."
+                            } else {
+                                "Stored in plain, unencrypted SharedPreferences — dev-only. Sent only on message requests as X-Provider-Key and never logged. Leave blank to use the server default."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    },
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = NabdbotSpacing.minTouchTarget)
+                )
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(NabdbotSpacing.sm)
@@ -349,10 +381,11 @@ fun SettingsScreen(
                     Button(
                         onClick = {
                             isSaving = true
-                            val ok = backendSettings.save(baseUrl, devToken)
+                            val ok = backendSettings.save(baseUrl, devToken, providerKey)
                             isSaving = false
                             baseUrl = backendSettings.baseUrl
                             devToken = backendSettings.devToken
+                            providerKey = backendSettings.providerKey
                             testResult = if (ok) {
                                 if (isRtl) "تم حفظ إعدادات الخادم." else "Backend settings saved."
                             } else {
