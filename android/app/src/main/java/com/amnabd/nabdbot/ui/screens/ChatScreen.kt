@@ -137,6 +137,8 @@ fun ChatScreen(
             result.fold(
                 onSuccess = { reply: ChatReply ->
                     messages = messages + ChatMessage(
+                        id = java.util.UUID.randomUUID().toString(),
+                        fromUser = false,
                         text = reply.text.ifBlank { if (isRtl) "لا يوجد رد نصي." else "No text reply." },
                         provider = reply.provider,
                         model = reply.model

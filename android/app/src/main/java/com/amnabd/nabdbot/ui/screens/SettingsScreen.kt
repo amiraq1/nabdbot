@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Cloud
@@ -46,12 +45,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.text.input.ImeOptions
 import androidx.compose.ui.text.input.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import com.amnabd.nabdbot.data.BackendException
 import com.amnabd.nabdbot.data.BackendSettings
 import com.amnabd.nabdbot.data.NabdbotApi
@@ -311,8 +310,7 @@ fun SettingsScreen(
                     singleLine = true,
                     visualTransformation = if (showToken) null else PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(
-                        keyboardType = if (showToken) KeyboardType.Text else KeyboardType.Password,
-                        imeOptions = ImeOptions.SuggestedActions
+                        keyboardType = if (showToken) KeyboardType.Text else KeyboardType.Password
                     ),
                     trailingIcon = {
                         TextButton(onClick = { showToken = !showToken }) {

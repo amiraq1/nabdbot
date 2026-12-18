@@ -19,24 +19,18 @@ data class ChatReply(
 private const val CONNECT_TIMEOUT_MS = 10_000
 private const val READ_TIMEOUT_MS = 45_000
 
-/**
- * Backend transport/HTTP failure. [code] is 0 for connection-level errors.
- * [messageAr] is an Arabic user-facing message; the raw body is kept for logging
- * in diagnostics only and never contains the token (it is sent in a header).
- */
 class BackendException(
     val code: Int,
     val messageAr: String,
     cause: Throwable? = null
 ) : IOException(messageAr, cause)
 
-/** Any failure from a call is normalized into an Arabic-facing [BackendException]. */
 internal fun Throwable.toBackendException(): BackendException = when (this) {
     is BackendException -> BackendException(
-            code = this.code,
-            messageAr = this.messageAr.ifBlank { "فشل الاتصال بالخادم الخلفي." },
-            cause = this.cause
-        )
+        code = this.code,
+        messageAr = this.messageAr.ifBlank { "فشل الاتصال بالخادم الخلفي." },
+        cause = this.cause
+    )
     is IllegalArgumentException -> BackendException(0, "بيانات غير صالحة: ${message ?: "تحقق من المدخلات."}")
     else -> BackendException(0, "فشل الاتصال بالخادم الخلفي. تحقق من الشبكة وأعد المحاولة.", this)
 }
@@ -100,7 +94,7 @@ object NabdbotApi {
         baseUrl: String,
         token: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             requireValidBaseUrl(baseUrl)
             val conn = URL("$baseUrl/health").openConnection() as HttpURLConnection
             try {
@@ -110,7 +104,9 @@ object NabdbotApi {
             } finally {
                 conn.disconnect()
             }
-        }.mapCatching { error -> throw error.toBackendException() }
+        } catch (e: Exception) {
+            Result.failure(e.toBackendException())
+        }
     }
 
     /**
@@ -122,7 +118,7 @@ object NabdbotApi {
         token: String = "",
         mode: String = "discussion"
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             requireValidBaseUrl(baseUrl)
             val conn = URL("$baseUrl/api/chat/conversations").openConnection() as HttpURLConnection
             try {
@@ -140,7 +136,9 @@ object NabdbotApi {
             } finally {
                 conn.disconnect()
             }
-        }.mapCatching { error -> throw error.toBackendException() }
+        } catch (e: Exception) {
+            Result.failure(e.toBackendException())
+        }
     }
 
     /**
@@ -154,7 +152,7 @@ object NabdbotApi {
         content: String,
         mode: String = "discussion"
     ): Result<ChatReply> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             requireValidBaseUrl(baseUrl)
             require(conversationId.isNotBlank()) { BackendException(0, "معرّف المحادثة فارغ.") }
             val conn = URL(
@@ -186,7 +184,9 @@ object NabdbotApi {
             } finally {
                 conn.disconnect()
             }
-        }.mapCatching { error -> throw error.toBackendException() }
+        } catch (e: Exception) {
+            Result.failure(e.toBackendException())
+        }
     }
 
     private fun requireValidBaseUrl(baseUrl: String) {
