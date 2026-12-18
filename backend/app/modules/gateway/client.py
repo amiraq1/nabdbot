@@ -1,0 +1,215 @@
+"""OpenAI-compatible Model Gateway with free-first NoMask primary and dev-echo mode."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable, Protocol
+
+import httpx
+
+from app.core.config import Settings
+from app.core.timings import TimingsConfig
+
+NOMASK_PROVIDER = "nomask"
+DEV_ECHO_PROVIDER = "dev-echo"
+DEV_ECHO_MODEL = "dev-echo"
+PROVIDER_ORDER = (NOMASK_PROVIDER,)
+
+
+class GatewayError(RuntimeError):
+    """Raised when the upstream model provider fails or rejects the request."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status_code: int = 502,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.retryable = retryable
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayResult:
+    """Normalized model reply metadata."""
+
+    content: str
+    provider: str
+    model: str
+    is_dev_fallback: bool = False
+    usage: dict[str, int] = field(default_factory=dict)
+
+
+class ModelGatewayProtocol(Protocol):
+    async def generate_chat_reply(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        mode: str,
+        request_id: str | None = None,
+    ) -> GatewayResult: ...
+
+
+class ModelGateway:
+    """OpenAI-compatible chat gateway honoring timings bounds and no-paid-fallback."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        timings: TimingsConfig,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        if timings.model_gateway.allow_paid_fallback is not False:
+            raise ValueError("ModelGateway requires allow_paid_fallback=False")
+        self._settings = settings
+        self._timings = timings
+        self._transport = transport
+        self._sleep = sleep_fn
+        self.provider_order = PROVIDER_ORDER
+
+    async def generate_chat_reply(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        mode: str,
+        request_id: str | None = None,
+    ) -> GatewayResult:
+        if self._settings.nomask_api_key is None:
+            return self._dev_echo_reply(messages=messages, mode=mode)
+        return await self._call_nomask(messages=messages, request_id=request_id)
+
+    def _dev_echo_reply(
+        self, *, messages: list[dict[str, str]], mode: str
+    ) -> GatewayResult:
+        last_user = ""
+        for msg in reversed(messages):
+            if msg.get("role") == "user":
+                last_user = msg.get("content", "")
+                break
+        return GatewayResult(
+            content=f"[dev-echo | provider=dev-echo | mode={mode}] {last_user}",
+            provider=DEV_ECHO_PROVIDER,
+            model=DEV_ECHO_MODEL,
+            is_dev_fallback=True,
+            usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        )
+
+    async def _call_nomask(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        request_id: str | None,
+    ) -> GatewayResult:
+        gateway_cfg = self._timings.model_gateway
+        max_retries = min(gateway_cfg.max_retries, 2)
+        retry_delays = list(gateway_cfg.retry_delays_seconds)
+        timeout = httpx.Timeout(float(gateway_cfg.request_timeout_seconds))
+        endpoint = f"{self._settings.nomask_base_url.rstrip('/')}/chat/completions"
+
+        headers = {
+            "Authorization": f"Bearer {self._settings.nomask_api_key}",
+            "Content-Type": "application/json",
+        }
+        if request_id:
+            headers["X-Request-ID"] = request_id
+
+        payload = {
+            "model": self._settings.nomask_model,
+            "messages": messages,
+        }
+
+        last_exc: GatewayError | None = None
+        async with httpx.AsyncClient(
+            timeout=timeout, transport=self._transport
+        ) as client:
+            for attempt in range(max_retries + 1):
+                try:
+                    response = await client.post(
+                        endpoint, headers=headers, json=payload
+                    )
+                except httpx.RequestError as exc:
+                    last_exc = GatewayError(
+                        "GATEWAY_NETWORK_ERROR",
+                        f"Upstream network error contacting NoMask ({type(exc).__name__}).",
+                        status_code=503,
+                        retryable=True,
+                    )
+                    if attempt < max_retries:
+                        await self._sleep(float(retry_delays[attempt]))
+                        continue
+                    raise last_exc from exc
+
+                if 500 <= response.status_code < 600:
+                    last_exc = GatewayError(
+                        "GATEWAY_UPSTREAM_5XX",
+                        f"Upstream NoMask returned HTTP {response.status_code}.",
+                        status_code=502,
+                        retryable=True,
+                    )
+                    if attempt < max_retries:
+                        await self._sleep(float(retry_delays[attempt]))
+                        continue
+                    raise last_exc
+
+                if response.status_code >= 400:
+                    # Never retry 4xx errors and never fall back to a paid provider.
+                    raise GatewayError(
+                        "GATEWAY_UPSTREAM_REJECTED",
+                        f"Upstream NoMask rejected request with HTTP {response.status_code}.",
+                        status_code=502,
+                        retryable=False,
+                    )
+
+                try:
+                    data = response.json()
+                    choices = data["choices"]
+                    content = choices[0]["message"]["content"]
+                except (ValueError, KeyError, IndexError, TypeError) as exc:
+                    raise GatewayError(
+                        "GATEWAY_INVALID_RESPONSE",
+                        "Upstream NoMask returned an unexpected response shape.",
+                        status_code=502,
+                        retryable=False,
+                    ) from exc
+
+                if not isinstance(content, str):
+                    raise GatewayError(
+                        "GATEWAY_INVALID_RESPONSE",
+                        "Upstream NoMask message content must be a string.",
+                        status_code=502,
+                        retryable=False,
+                    )
+
+                usage_raw = data.get("usage")
+                usage = (
+                    {
+                        k: int(v)
+                        for k, v in usage_raw.items()
+                        if isinstance(k, str)
+                        and isinstance(v, int)
+                        and not isinstance(v, bool)
+                    }
+                    if isinstance(usage_raw, dict)
+                    else {}
+                )
+                model_name = data.get("model")
+                return GatewayResult(
+                    content=content,
+                    provider=NOMASK_PROVIDER,
+                    model=model_name
+                    if isinstance(model_name, str) and model_name
+                    else self._settings.nomask_model,
+                    is_dev_fallback=False,
+                    usage=usage,
+                )
+
+        assert last_exc is not None
+        raise last_exc
