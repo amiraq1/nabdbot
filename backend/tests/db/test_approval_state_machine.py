@@ -1,4 +1,4 @@
-﻿"""Approval state machine and privilege hardening (Phase 1, SEC-02, FINDING-02).
+"""Approval state machine and privilege hardening (Phase 1, SEC-02, FINDING-02).
 
 Every test connects with REAL login roles (nabdbot_test_app / worker / audit / admin /
 owner) against a disposable PostgreSQL, never with a superuser, so effective
