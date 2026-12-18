@@ -89,18 +89,18 @@ private fun encodePath(value: String): String =
  */
 object NabdbotApi {
 
-    /** GET /health — backend liveness. Resolves with the raw response body. */
+    /** GET /healthz — backend liveness. Resolves with the raw response body. */
     suspend fun health(
         baseUrl: String,
         token: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             requireValidBaseUrl(baseUrl)
-            val conn = URL("$baseUrl/health").openConnection() as HttpURLConnection
+            val conn = URL("${normalizeBaseUrl(baseUrl)}/healthz").openConnection() as HttpURLConnection
             try {
                 conn.requestMethod = "GET"
                 conn.applyCommon(token)
-                conn.executeBody().ifEmpty { "ok" }
+                Result.success(conn.executeBody().ifEmpty { "ok" })
             } finally {
                 conn.disconnect()
             }
@@ -110,7 +110,7 @@ object NabdbotApi {
     }
 
     /**
-     * POST /api/chat/conversations — creates a conversation and returns its id.
+     * POST /v1/conversations — creates a conversation and returns its id.
      * The response must contain an `id` (or `conversation_id`) field.
      */
     suspend fun createConversation(
@@ -120,19 +120,24 @@ object NabdbotApi {
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             requireValidBaseUrl(baseUrl)
-            val conn = URL("$baseUrl/api/chat/conversations").openConnection() as HttpURLConnection
+            val conn = URL("${normalizeBaseUrl(baseUrl)}/v1/conversations").openConnection() as HttpURLConnection
             try {
                 conn.requestMethod = "POST"
                 conn.doOutput = true
                 conn.applyCommon(token)
                 conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                val body = buildString {
+                    append("{\"title\":")
+                    append(jsonString(mode))
+                    append('}')
+                }
                 conn.outputStream.use { out ->
-                    out.write(jsonString("{\"mode\":${jsonString(mode)}}").toByteArray(Charsets.UTF_8))
+                    out.write(body.toByteArray(Charsets.UTF_8))
                 }
                 val json = JSONObject(conn.executeBody())
                 val id = json.optString("id").ifEmpty { json.optString("conversation_id") }
                 if (id.isBlank()) throw BackendException(0, "الخادم لم يُرجع معرّف محادثة.")
-                id
+                Result.success(id)
             } finally {
                 conn.disconnect()
             }
