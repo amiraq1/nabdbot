@@ -190,7 +190,8 @@ jobs:
             backend/db/migrations/0003_rls.sql \
             backend/db/migrations/0004_auth_sessions.sql \
             backend/db/migrations/0005_approvals_gateway.sql \
-            backend/db/migrations/0006_audit_recovery.sql; do
+            backend/db/migrations/0006_audit_recovery.sql \
+            backend/db/migrations/0007_audit_hardening.sql; do
             psql -v ON_ERROR_STOP=1 -h "${PG_HOST}" -p "${PG_PORT}" -U "${PG_SUPERUSER}" -d "${PG_DB}" -f "${sql_file}"
           done
 
