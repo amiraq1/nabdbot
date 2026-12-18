@@ -51,7 +51,9 @@ from psycopg import errors as pg_errors  # noqa: E402
 
 
 PR3_FUNCTIONS = (
-    "approvals_enforce_immutable_fields",
+    "approvals_enforce_state_machine",
+    "approvals_enforce_pending_insert",
+    "request_approval",
     "decide_approval",
     "consume_approval",
     "expire_approvals",
@@ -59,13 +61,20 @@ PR3_FUNCTIONS = (
     "settle_model_quota",
 )
 
-APP_ONLY_FUNCTIONS = (
+# Migration 0009: approval lifecycle functions are SECURITY DEFINER with a fixed search_path.
+APPROVAL_DEFINER_FUNCTIONS = (
+    "request_approval",
     "decide_approval",
     "consume_approval",
     "expire_approvals",
+)
+
+# Quota functions stay SECURITY INVOKER and app-only until the Model Gateway phase.
+APP_ONLY_QUOTA_FUNCTIONS = (
     "reserve_model_quota",
     "settle_model_quota",
 )
+
 
 
 def _sha256_hex(label: str) -> str:
@@ -138,6 +147,7 @@ def seeded_gateway_tenants() -> Iterator[dict[str, dict[str, Any]]]:
             "action_hash": action_hash,
             "idempotency_key": idem_key,
             "snapshot": snapshot,
+            "label": label,
         }
 
         with psycopg.connect(owner_dsn, autocommit=False) as conn:
@@ -206,8 +216,45 @@ def seeded_gateway_tenants() -> Iterator[dict[str, dict[str, Any]]]:
                         cur.execute("DELETE FROM public.tools WHERE name = 'web_fetch'")
 
 
+CONSUME_SQL = (
+    "SELECT status, consumed_at, outcome FROM public.consume_approval("
+    "%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)"
+)
+
+
+def _tenant_approval(tenant: dict[str, Any]) -> dict[str, Any]:
+    """Bindings of the approval created by the seeded_gateway_tenants fixture."""
+    return {
+        "id": tenant["approval_id"],
+        "action_hash": tenant["action_hash"],
+        "run_id": tenant["run_id"],
+        "step_id": None,
+        "tool_name": "web_fetch",
+        "tool_schema_version": 1,
+        "connector_account_id": f"acct-{tenant['label']}",
+        "destination": f"https://example.invalid/{tenant['label']}",
+        "payload": tenant["snapshot"],
+        "idempotency_key": tenant["idempotency_key"],
+    }
+
+
+def _consume_params(ap: dict[str, Any], **override: Any) -> tuple[Any, ...]:
+    merged = {**ap, **override}
+    return (
+        merged["id"],
+        merged["action_hash"],
+        merged["run_id"],
+        merged["step_id"],
+        merged["tool_name"],
+        merged["tool_schema_version"],
+        merged["connector_account_id"],
+        merged["destination"],
+        json.dumps(merged["payload"]),
+        merged["idempotency_key"],
+    )
+
+
 def _insert_approval(
-    cur: psycopg.Cursor,
     tenant: dict[str, Any],
     *,
     status: str = "pending",
@@ -215,46 +262,86 @@ def _insert_approval(
     expires_at: datetime | None = None,
     decided_at: datetime | None = None,
     label: str = "extra",
-) -> tuple[uuid.UUID, str, str]:
+) -> dict[str, Any]:
+    """Create an extra approval through the OWNER role (fixture only).
+
+    Runtime roles have no INSERT/UPDATE on approvals (migration 0009). The row is
+    inserted pending and, if requested, moved to 'approved' through a legal transition.
+    """
     now = created_at or datetime.now(timezone.utc)
     exp = expires_at or (now + timedelta(seconds=300))
     aid = uuid.uuid4()
-    action_hash = _sha256_hex(f"{label}-{aid}")
-    idem_key = f"idem-{label}-{aid}"
-    snapshot = {"label": label, "aid": str(aid)}
+    ap = {
+        "id": aid,
+        "action_hash": _sha256_hex(f"{label}-{aid}"),
+        "run_id": tenant["run_id"],
+        "step_id": None,
+        "tool_name": "web_fetch",
+        "tool_schema_version": 1,
+        "connector_account_id": "acct-test",
+        "destination": "https://example.invalid/item",
+        "payload": {"label": label, "aid": str(aid)},
+        "idempotency_key": f"idem-{label}-{aid}",
+    }
+    with _connect("NABDBOT_TEST_OWNER_DSN") as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                _set_local_user(cur, tenant["user_id"])
+                cur.execute(
+                    """
+                    INSERT INTO public.approvals (
+                        id, run_id, user_id, tool_name, tool_schema_version,
+                        connector_account_id, destination, action_hash,
+                        idempotency_key, approved_payload_snapshot,
+                        status, expires_at, created_at
+                    )
+                    VALUES (%s, %s, %s, 'web_fetch', 1, 'acct-test', 'https://example.invalid/item',
+                            %s, %s, %s::jsonb, 'pending', %s, %s)
+                    """,
+                    (
+                        aid,
+                        tenant["run_id"],
+                        tenant["user_id"],
+                        ap["action_hash"],
+                        ap["idempotency_key"],
+                        json.dumps(ap["payload"]),
+                        exp,
+                        now,
+                    ),
+                )
+                if status == "approved":
+                    cur.execute(
+                        "UPDATE public.approvals SET status = 'approved', decided_at = %s WHERE id = %s",
+                        (decided_at or now, aid),
+                    )
+                elif status != "pending":
+                    raise AssertionError(f"unsupported fixture status {status}")
+    return ap
 
-    cur.execute(
-        """
-        INSERT INTO public.approvals (
-            id, run_id, user_id, tool_name, tool_schema_version,
-            connector_account_id, destination, action_hash,
-            idempotency_key, approved_payload_snapshot,
-            status, decided_at, expires_at, created_at
+
+def _decide(conn: psycopg.Connection, tenant: dict[str, Any], approval_id: Any, decision: str, action_hash: str | None = None):
+    with conn.cursor() as cur:
+        _set_local_user(cur, tenant["user_id"])
+        cur.execute(
+            "SELECT approval_id, status, decided_at, outcome FROM public.decide_approval(%s, %s, %s)",
+            (approval_id, decision, action_hash if action_hash is not None else tenant["action_hash"]),
         )
-        VALUES (%s, %s, %s, 'web_fetch', 1, 'acct-test', 'https://example.invalid/item',
-                %s, %s, %s::jsonb, %s, %s, %s, %s)
-        """,
-        (
-            aid,
-            tenant["run_id"],
-            tenant["user_id"],
-            action_hash,
-            idem_key,
-            json.dumps(snapshot),
-            status,
-            decided_at,
-            exp,
-            now,
-        ),
-    )
-    return aid, action_hash, idem_key
+        return cur.fetchone()
+
+
+def _consume(conn: psycopg.Connection, tenant: dict[str, Any], ap: dict[str, Any], **override: Any):
+    with conn.cursor() as cur:
+        _set_local_user(cur, tenant["user_id"])
+        cur.execute(CONSUME_SQL, _consume_params(ap, **override))
+        return cur.fetchone()
 
 
 def test_pr3_rls_metadata_and_function_hardening(
     seeded_gateway_tenants: dict[str, dict[str, Any]],
 ) -> None:
-    """Verify FORCE RLS on usage_quotas, SECURITY INVOKER + pinned search_path, and app-only EXECUTE."""
+    """Function metadata and EXECUTE grants, verified with real login roles."""
     user_a = seeded_gateway_tenants["a"]
+    ap = _tenant_approval(user_a)
 
     with _connect("NABDBOT_TEST_APP_DSN") as conn:
         with conn.transaction():
@@ -264,14 +351,14 @@ def test_pr3_rls_metadata_and_function_hardening(
                     SELECT c.relrowsecurity, c.relforcerowsecurity
                     FROM pg_class c
                     JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname = 'public' AND c.relname = 'usage_quotas'
+                    WHERE n.nspname = 'public' AND c.relname IN ('usage_quotas', 'approvals')
                     """
                 )
-                assert cur.fetchone() == (True, True)
+                assert cur.fetchall() == [(True, True), (True, True)]
 
                 cur.execute(
                     """
-                    SELECT p.proname, p.prosecdef, p.proconfig
+                    SELECT p.proname, p.prosecdef, p.proconfig, pg_get_userbyid(p.proowner)
                     FROM pg_proc p
                     JOIN pg_namespace n ON n.oid = p.pronamespace
                     WHERE n.nspname = 'public'
@@ -279,29 +366,49 @@ def test_pr3_rls_metadata_and_function_hardening(
                     """,
                     (list(PR3_FUNCTIONS),),
                 )
-                funcs = {row[0]: (row[1], row[2] or []) for row in cur.fetchall()}
+                funcs = {row[0]: (row[1], row[2] or [], row[3]) for row in cur.fetchall()}
                 for fn_name in PR3_FUNCTIONS:
                     assert fn_name in funcs, f"Missing expected SQL function: {fn_name}"
-                    is_secdef, cfg = funcs[fn_name]
-                    assert is_secdef is False, f"{fn_name} must be SECURITY INVOKER"
+                    is_secdef, cfg, owner = funcs[fn_name]
                     assert any(item.startswith("search_path=") for item in cfg), (
                         f"{fn_name} must pin search_path: {cfg}"
                     )
+                    assert owner == "nabdbot_owner"
+                    expected_definer = fn_name in APPROVAL_DEFINER_FUNCTIONS
+                    assert is_secdef is expected_definer, f"{fn_name} security mode"
+                    if expected_definer:
+                        assert "search_path=pg_catalog, public, pg_temp" in cfg
 
-    # Worker, audit, and admin roles must be denied EXECUTE on PR-3 app-only functions
-    for env_var in (
+    # Every role other than the designated caller must be denied EXECUTE.
+    call_map = {
+        "decide_approval": ("NABDBOT_TEST_APP_DSN", "SELECT * FROM public.decide_approval(%s, 'approve', %s)", (ap["id"], ap["action_hash"])),
+        "consume_approval": ("NABDBOT_TEST_WORKER_DSN", CONSUME_SQL.replace("SELECT status, consumed_at, outcome", "SELECT *"), _consume_params(ap)),
+        "expire_approvals": ("NABDBOT_TEST_WORKER_DSN", "SELECT public.expire_approvals()", ()),
+        "request_approval": (
+            "NABDBOT_TEST_WORKER_DSN",
+            "SELECT * FROM public.request_approval(%s, NULL, 'web_fetch', 1, 'c', 'd', %s, %s, '{}'::jsonb, '{}'::jsonb)",
+            (ap["run_id"], _sha256_hex("meta"), "meta-idem"),
+        ),
+    }
+    all_dsns = (
+        "NABDBOT_TEST_APP_DSN",
         "NABDBOT_TEST_WORKER_DSN",
         "NABDBOT_TEST_AUDIT_DSN",
         "NABDBOT_TEST_ADMIN_DSN",
-    ):
+    )
+    for fn_name, (allowed_dsn, sql, params) in call_map.items():
+        for env_var in all_dsns:
+            if env_var == allowed_dsn:
+                continue
+            with _connect(env_var) as conn:
+                with pytest.raises(pg_errors.InsufficientPrivilege):
+                    with conn.transaction():
+                        with conn.cursor() as cur:
+                            cur.execute(sql, params)
+
+    for env_var in ("NABDBOT_TEST_WORKER_DSN", "NABDBOT_TEST_AUDIT_DSN", "NABDBOT_TEST_ADMIN_DSN"):
         with _connect(env_var) as conn:
             calls = (
-                ("SELECT * FROM public.decide_approval(%s, 'approve')", (user_a["approval_id"],)),
-                (
-                    "SELECT * FROM public.consume_approval(%s, %s)",
-                    (user_a["approval_id"], user_a["action_hash"]),
-                ),
-                ("SELECT public.expire_approvals()", ()),
                 (
                     "SELECT * FROM public.reserve_model_quota('nomask', 'solar-mini-4-5', 100)",
                     (),
@@ -321,58 +428,68 @@ def test_pr3_rls_metadata_and_function_hardening(
 def test_approval_decide_once_and_consume_once(
     seeded_gateway_tenants: dict[str, dict[str, Any]],
 ) -> None:
-    """decide_approval succeeds only once from pending; consume_approval marks consumed once."""
+    """decide_approval (app) succeeds only once; consume_approval (worker) marks consumed once."""
     user_a = seeded_gateway_tenants["a"]
+    ap = _tenant_approval(user_a)
 
-    with _connect("NABDBOT_TEST_APP_DSN") as conn:
+    with _connect("NABDBOT_TEST_APP_DSN") as app_conn, _connect("NABDBOT_TEST_WORKER_DSN") as worker_conn:
         # Invalid decision rejected
         with pytest.raises(pg_errors.CheckViolation):
-            with conn.transaction():
-                with conn.cursor() as cur:
-                    _set_local_user(cur, user_a["user_id"])
-                    cur.execute(
-                        "SELECT * FROM public.decide_approval(%s, 'maybe')",
-                        (user_a["approval_id"],),
-                    )
+            with app_conn.transaction():
+                _decide(app_conn, user_a, ap["id"], "maybe")
 
         # First decision ('approve') succeeds
-        with conn.transaction():
-            with conn.cursor() as cur:
-                _set_local_user(cur, user_a["user_id"])
-                cur.execute(
-                    """
-                    SELECT approval_id, status, decided_at, outcome
-                    FROM public.decide_approval(%s, 'approve')
-                    """,
-                    (user_a["approval_id"],),
-                )
-                aid, status, decided_at, outcome = cur.fetchone()
-                assert aid == user_a["approval_id"]
-                assert status == "approved"
-                assert decided_at is not None
-                assert outcome == "decided"
+        with app_conn.transaction():
+            aid, status, decided_at, outcome = _decide(app_conn, user_a, ap["id"], "approve")
+        assert aid == ap["id"]
+        assert status == "approved"
+        assert decided_at is not None
+        assert outcome == "decided"
 
         # Second decision (even 'reject') is refused with already_decided; status stays approved
-        with conn.transaction():
-            with conn.cursor() as cur:
+        with app_conn.transaction():
+            aid, status, decided_at_2, outcome = _decide(app_conn, user_a, ap["id"], "reject")
+        assert (aid, status, decided_at_2, outcome) == (ap["id"], "approved", decided_at, "already_decided")
+
+        # Consume once succeeds and returns the stored snapshot + idempotency_key
+        with worker_conn.transaction():
+            with worker_conn.cursor() as cur:
                 _set_local_user(cur, user_a["user_id"])
                 cur.execute(
-                    """
-                    SELECT approval_id, status, decided_at, outcome
-                    FROM public.decide_approval(%s, 'reject')
-                    """,
-                    (user_a["approval_id"],),
+                    CONSUME_SQL.replace(
+                        "SELECT status, consumed_at, outcome",
+                        "SELECT approval_id, status, consumed_at, idempotency_key, approved_payload_snapshot, "
+                        "tool_name, tool_schema_version, connector_account_id, destination, outcome",
+                    ),
+                    _consume_params(ap),
                 )
-                aid, status, decided_at_2, outcome = cur.fetchone()
-                assert aid == user_a["approval_id"]
-                assert status == "approved"
-                assert decided_at_2 == decided_at
-                assert outcome == "already_decided"
+                row = cur.fetchone()
+        assert row[0] == ap["id"]
+        assert row[1] == "consumed"
+        assert row[2] is not None
+        assert row[3] == user_a["idempotency_key"]
+        assert row[4] == user_a["snapshot"]
+        assert row[5] == "web_fetch"
+        assert row[6] == 1
+        assert row[7] == "acct-a"
+        assert row[8] == "https://example.invalid/a"
+        assert row[9] == "consumed"
 
-        # Snapshot and action_hash are immutable after creation
+        # Replay consume fails with already_consumed
+        with worker_conn.transaction():
+            status, consumed_at, outcome = _consume(worker_conn, user_a, ap)
+        assert (status, outcome) == ("consumed", "already_consumed")
+
+        # Cannot decide an already consumed approval
+        with app_conn.transaction():
+            _, status, _, outcome = _decide(app_conn, user_a, ap["id"], "reject")
+        assert (status, outcome) == ("consumed", "already_consumed")
+
+    # Immutable columns cannot be rewritten even by the owner (trigger applies to every role).
+    with _connect("NABDBOT_TEST_OWNER_DSN") as owner_conn:
         with pytest.raises(pg_errors.DataException):
-            with conn.transaction():
-                with conn.cursor() as cur:
+            with owner_conn.transaction():
+                with owner_conn.cursor() as cur:
                     _set_local_user(cur, user_a["user_id"])
                     cur.execute(
                         """
@@ -380,53 +497,8 @@ def test_approval_decide_once_and_consume_once(
                         SET approved_payload_snapshot = '{"tampered": true}'::jsonb
                         WHERE id = %s
                         """,
-                        (user_a["approval_id"],),
+                        (ap["id"],),
                     )
-
-        # Consume once succeeds and returns snapshot + idempotency_key
-        with conn.transaction():
-            with conn.cursor() as cur:
-                _set_local_user(cur, user_a["user_id"])
-                cur.execute(
-                    """
-                    SELECT approval_id, status, consumed_at, idempotency_key,
-                           approved_payload_snapshot, tool_name, tool_schema_version,
-                           connector_account_id, destination, outcome
-                    FROM public.consume_approval(%s, %s)
-                    """,
-                    (user_a["approval_id"], user_a["action_hash"]),
-                )
-                row = cur.fetchone()
-                assert row[0] == user_a["approval_id"]
-                assert row[1] == "consumed"
-                assert row[2] is not None
-                assert row[3] == user_a["idempotency_key"]
-                assert row[4] == user_a["snapshot"]
-                assert row[5] == "web_fetch"
-                assert row[6] == 1
-                assert row[7] == "acct-a"
-                assert row[8] == "https://example.invalid/a"
-                assert row[9] == "consumed"
-
-        # Replay consume fails with already_consumed
-        with conn.transaction():
-            with conn.cursor() as cur:
-                _set_local_user(cur, user_a["user_id"])
-                cur.execute(
-                    "SELECT status, outcome FROM public.consume_approval(%s, %s)",
-                    (user_a["approval_id"], user_a["action_hash"]),
-                )
-                assert cur.fetchone() == ("consumed", "already_consumed")
-
-        # Cannot decide an already consumed approval
-        with conn.transaction():
-            with conn.cursor() as cur:
-                _set_local_user(cur, user_a["user_id"])
-                cur.execute(
-                    "SELECT status, outcome FROM public.decide_approval(%s, 'reject')",
-                    (user_a["approval_id"],),
-                )
-                assert cur.fetchone() == ("consumed", "already_consumed")
 
 
 def test_approval_reject_path(
@@ -434,97 +506,82 @@ def test_approval_reject_path(
 ) -> None:
     """Rejecting an approval prevents later approval or consumption."""
     user_a = seeded_gateway_tenants["a"]
+    ap = _tenant_approval(user_a)
 
-    with _connect("NABDBOT_TEST_APP_DSN") as conn:
-        with conn.transaction():
-            with conn.cursor() as cur:
-                _set_local_user(cur, user_a["user_id"])
-                cur.execute(
-                    "SELECT status, decided_at, outcome FROM public.decide_approval(%s, 'reject')",
-                    (user_a["approval_id"],),
-                )
-                status, decided_at, outcome = cur.fetchone()
-                assert status == "rejected"
-                assert decided_at is not None
-                assert outcome == "decided"
+    with _connect("NABDBOT_TEST_APP_DSN") as app_conn, _connect("NABDBOT_TEST_WORKER_DSN") as worker_conn:
+        with app_conn.transaction():
+            _, status, decided_at, outcome = _decide(app_conn, user_a, ap["id"], "reject")
+        assert status == "rejected"
+        assert decided_at is not None
+        assert outcome == "decided"
 
-                cur.execute(
-                    "SELECT status, outcome FROM public.decide_approval(%s, 'approve')",
-                    (user_a["approval_id"],),
-                )
-                assert cur.fetchone() == ("rejected", "already_decided")
+        with app_conn.transaction():
+            _, status, _, outcome = _decide(app_conn, user_a, ap["id"], "approve")
+        assert (status, outcome) == ("rejected", "already_decided")
 
-                cur.execute(
-                    "SELECT status, consumed_at, outcome FROM public.consume_approval(%s, %s)",
-                    (user_a["approval_id"], user_a["action_hash"]),
-                )
-                assert cur.fetchone() == ("rejected", None, "rejected")
+        with worker_conn.transaction():
+            assert _consume(worker_conn, user_a, ap) == ("rejected", None, "rejected")
 
 
 def test_approval_expiry_at_consume_and_expire_approvals(
     seeded_gateway_tenants: dict[str, dict[str, Any]],
 ) -> None:
-    """TC-SEC-37: 300s TTL enforced at consumption even if approved earlier; expire_approvals() sweeps pending."""
+    """TC-SEC-37: 300s TTL enforced at consumption even if approved earlier; expire_approvals() sweeps."""
     user_a = seeded_gateway_tenants["a"]
     past_created = datetime.now(timezone.utc) - timedelta(seconds=305)
     past_expires = past_created + timedelta(seconds=300)  # expired 5s ago (clicked at 299s, consumed at 305s)
     past_decided = past_created + timedelta(seconds=299)
 
-    with _connect("NABDBOT_TEST_APP_DSN") as conn:
-        with conn.transaction():
-            with conn.cursor() as cur:
+    expired_approved = _insert_approval(
+        user_a,
+        status="approved",
+        created_at=past_created,
+        expires_at=past_expires,
+        decided_at=past_decided,
+        label="exp-at-consume",
+    )
+    expired_pending = _insert_approval(
+        user_a, status="pending", created_at=past_created, expires_at=past_expires, label="exp-pending"
+    )
+    sweep_pending = _insert_approval(
+        user_a, status="pending", created_at=past_created, expires_at=past_expires, label="sweep-pending"
+    )
+    sweep_approved = _insert_approval(
+        user_a,
+        status="approved",
+        created_at=past_created,
+        expires_at=past_expires,
+        decided_at=past_decided,
+        label="sweep-approved",
+    )
+
+    with _connect("NABDBOT_TEST_APP_DSN") as app_conn, _connect("NABDBOT_TEST_WORKER_DSN") as worker_conn:
+        # Consume of approved-but-expired approval must be refused at consumption time
+        with worker_conn.transaction():
+            assert _consume(worker_conn, user_a, expired_approved) == ("expired", None, "expired")
+        # ... and a pending-but-expired approval cannot be consumed either
+        with worker_conn.transaction():
+            assert _consume(worker_conn, user_a, expired_pending) == ("expired", None, "expired")
+
+        # decide_approval on an expired pending row refuses
+        with app_conn.transaction():
+            row = _decide(app_conn, user_a, sweep_pending["id"], "approve", sweep_pending["action_hash"])
+        assert row[1:] == ("expired", None, "expired")
+
+        # expire_approvals() sweeps expired pending AND approved rows and spares valid pending ones
+        with worker_conn.transaction():
+            with worker_conn.cursor() as cur:
                 _set_local_user(cur, user_a["user_id"])
-                expired_approved_id, expired_approved_hash, _ = _insert_approval(
-                    cur,
-                    user_a,
-                    status="approved",
-                    created_at=past_created,
-                    expires_at=past_expires,
-                    decided_at=past_decided,
-                    label="exp-at-consume",
-                )
-                expired_pending_id, _, _ = _insert_approval(
-                    cur,
-                    user_a,
-                    status="pending",
-                    created_at=past_created,
-                    expires_at=past_expires,
-                    label="exp-pending",
-                )
-
-                # Consume of approved-but-expired approval must be refused at consumption time
-                cur.execute(
-                    "SELECT status, consumed_at, outcome FROM public.consume_approval(%s, %s)",
-                    (expired_approved_id, expired_approved_hash),
-                )
-                assert cur.fetchone() == ("expired", None, "expired")
-
-                # decide_approval on expired pending row must also refuse and mark expired
-                cur.execute(
-                    "SELECT status, decided_at, outcome FROM public.decide_approval(%s, 'approve')",
-                    (expired_pending_id,),
-                )
-                assert cur.fetchone() == ("expired", None, "expired")
-
-                # expire_approvals() sweeps only pending expired rows and spares valid pending ones
-                sweep_target_id, _, _ = _insert_approval(
-                    cur,
-                    user_a,
-                    status="pending",
-                    created_at=past_created,
-                    expires_at=past_expires,
-                    label="sweep-target",
-                )
                 cur.execute("SELECT public.expire_approvals()")
-                assert cur.fetchone()[0] == 1
-
+                assert cur.fetchone()[0] == 1  # sweep_approved only; the others were expired lazily
                 cur.execute(
-                    "SELECT id, status FROM public.approvals WHERE id IN (%s, %s)",
-                    (sweep_target_id, user_a["approval_id"]),
+                    "SELECT id, status FROM public.approvals WHERE id = ANY(%s)",
+                    ([sweep_pending["id"], sweep_approved["id"], user_a["approval_id"]],),
                 )
                 statuses = dict(cur.fetchall())
-                assert statuses[sweep_target_id] == "expired"
-                assert statuses[user_a["approval_id"]] == "pending"
+        assert statuses[sweep_pending["id"]] == "expired"
+        assert statuses[sweep_approved["id"]] == "expired"
+        assert statuses[user_a["approval_id"]] == "pending"
 
 
 def test_approval_hash_mismatch_refused(
@@ -532,31 +589,24 @@ def test_approval_hash_mismatch_refused(
 ) -> None:
     """consume_approval refuses wrong or malformed action_hash without consuming the approval."""
     user_a = seeded_gateway_tenants["a"]
+    ap = _tenant_approval(user_a)
     wrong_hash = _sha256_hex("tampered-payload")
 
-    with _connect("NABDBOT_TEST_APP_DSN") as conn:
-        with conn.transaction():
-            with conn.cursor() as cur:
-                _set_local_user(cur, user_a["user_id"])
-                cur.execute(
-                    "SELECT outcome FROM public.decide_approval(%s, 'approve')",
-                    (user_a["approval_id"],),
-                )
-                assert cur.fetchone()[0] == "decided"
+    with _connect("NABDBOT_TEST_APP_DSN") as app_conn, _connect("NABDBOT_TEST_WORKER_DSN") as worker_conn:
+        with app_conn.transaction():
+            assert _decide(app_conn, user_a, ap["id"], "approve")[3] == "decided"
 
-                for bad_hash in (wrong_hash, "A" * 64, "not-hex"):
-                    cur.execute(
-                        "SELECT status, consumed_at, outcome FROM public.consume_approval(%s, %s)",
-                        (user_a["approval_id"], bad_hash),
-                    )
-                    assert cur.fetchone() == ("approved", None, "action_hash_mismatch")
-
-                # Valid hash still succeeds because mismatch did not consume or corrupt the approval
-                cur.execute(
-                    "SELECT status, outcome FROM public.consume_approval(%s, %s)",
-                    (user_a["approval_id"], user_a["action_hash"]),
+        with worker_conn.transaction():
+            for bad_hash in (wrong_hash, "A" * 64, "not-hex"):
+                assert _consume(worker_conn, user_a, ap, action_hash=bad_hash) == (
+                    "approved",
+                    None,
+                    "action_hash_mismatch",
                 )
-                assert cur.fetchone() == ("consumed", "consumed")
+            # Valid hash still succeeds because mismatch did not consume or corrupt the approval
+            status, consumed_at, outcome = _consume(worker_conn, user_a, ap)
+            assert (status, outcome) == ("consumed", "consumed")
+            assert consumed_at is not None
 
 
 def test_concurrent_consume_race_exactly_one_wins(
@@ -564,19 +614,14 @@ def test_concurrent_consume_race_exactly_one_wins(
 ) -> None:
     """TC-SEC-37: Concurrent consume_approval calls on one approved card yield exactly one winner."""
     user_a = seeded_gateway_tenants["a"]
-    app_dsn = _get_dsn("NABDBOT_TEST_APP_DSN")
+    ap = _tenant_approval(user_a)
+    worker_dsn = _get_dsn("NABDBOT_TEST_WORKER_DSN")
 
     with _connect("NABDBOT_TEST_APP_DSN") as conn:
         with conn.transaction():
-            with conn.cursor() as cur:
-                _set_local_user(cur, user_a["user_id"])
-                cur.execute(
-                    "SELECT outcome FROM public.decide_approval(%s, 'approve')",
-                    (user_a["approval_id"],),
-                )
-                assert cur.fetchone()[0] == "decided"
+            assert _decide(conn, user_a, ap["id"], "approve")[3] == "decided"
 
-    workers = 4
+    workers = 8
     barrier = threading.Barrier(workers)
     outcomes: list[tuple[str, str]] = []
     errors: list[BaseException] = []
@@ -584,18 +629,15 @@ def test_concurrent_consume_race_exactly_one_wins(
 
     def _consume_worker() -> None:
         try:
-            with psycopg.connect(app_dsn, autocommit=False) as t_conn:
+            with psycopg.connect(worker_dsn, autocommit=False) as t_conn:
                 with t_conn.transaction():
                     with t_conn.cursor() as cur:
                         _set_local_user(cur, user_a["user_id"])
                         barrier.wait(timeout=5)
-                        cur.execute(
-                            "SELECT status, outcome FROM public.consume_approval(%s, %s)",
-                            (user_a["approval_id"], user_a["action_hash"]),
-                        )
+                        cur.execute(CONSUME_SQL, _consume_params(ap))
                         row = cur.fetchone()
                         with lock:
-                            outcomes.append((row[0], row[1]))
+                            outcomes.append((row[0], row[2]))
         except BaseException as exc:  # pragma: no cover - surfaced by assertion
             with lock:
                 errors.append(exc)
@@ -604,7 +646,7 @@ def test_concurrent_consume_race_exactly_one_wins(
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=10)
+        t.join(timeout=15)
 
     assert not errors, f"Concurrent consume workers raised errors: {errors}"
     assert len(outcomes) == workers
@@ -632,8 +674,8 @@ def test_concurrent_decide_race_exactly_one_wins(
                         _set_local_user(cur, user_a["user_id"])
                         barrier.wait(timeout=5)
                         cur.execute(
-                            "SELECT status, outcome FROM public.decide_approval(%s, %s)",
-                            (user_a["approval_id"], decision),
+                            "SELECT status, outcome FROM public.decide_approval(%s, %s, %s)",
+                            (user_a["approval_id"], decision, user_a["action_hash"]),
                         )
                         row = cur.fetchone()
                         with lock:
@@ -657,6 +699,7 @@ def test_concurrent_decide_race_exactly_one_wins(
     winning_status = winners[0][0]
     assert winning_status in ("approved", "rejected")
     assert all(r[0] == winning_status for r in losers)
+
 
 
 def test_provider_registry_seeded_and_admin_only(
@@ -913,19 +956,7 @@ def test_cross_user_isolation_approvals_and_quotas(
                 cur.execute("SELECT COUNT(*) FROM public.usage_quotas")
                 assert cur.fetchone()[0] == 0
 
-                cur.execute(
-                    "SELECT outcome FROM public.decide_approval(%s, 'approve')",
-                    (user_a["approval_id"],),
-                )
-                assert cur.fetchone()[0] == "not_found"
-
-                cur.execute(
-                    "SELECT outcome FROM public.consume_approval(%s, %s)",
-                    (user_a["approval_id"], user_a["action_hash"]),
-                )
-                assert cur.fetchone()[0] == "not_found"
-
-                cur.execute("SELECT public.expire_approvals()")
+                cur.execute("SELECT COUNT(*) FROM public.approvals")
                 assert cur.fetchone()[0] == 0
 
                 cur.execute(
@@ -964,16 +995,13 @@ def test_cross_user_isolation_approvals_and_quotas(
                 assert cur.fetchone()[0] == 0
 
                 cur.execute(
-                    "SELECT outcome FROM public.decide_approval(%s, 'approve')",
-                    (user_a["approval_id"],),
-                )
-                assert cur.fetchone()[0] == "not_found"
-
-                cur.execute(
-                    "SELECT outcome FROM public.consume_approval(%s, %s)",
+                    "SELECT outcome FROM public.decide_approval(%s, 'approve', %s)",
                     (user_a["approval_id"], user_a["action_hash"]),
                 )
                 assert cur.fetchone()[0] == "not_found"
+
+                cur.execute("SELECT COUNT(*) FROM public.approvals WHERE id = %s", (user_a["approval_id"],))
+                assert cur.fetchone()[0] == 0
 
                 # User B's own quota is completely independent of User A's
                 cur.execute(

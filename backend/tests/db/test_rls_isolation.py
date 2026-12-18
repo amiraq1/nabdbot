@@ -815,10 +815,12 @@ def test_core_table_constraints(
                         (user_a["conversation_id"], user_a["user_id"]),
                     )
 
-        # Duplicate approvals.idempotency_key rejected
-        with pytest.raises(pg_errors.UniqueViolation):
-            with conn.transaction():
-                with conn.cursor() as cur:
+        # Duplicate approvals.idempotency_key rejected. This is a table-level constraint,
+        # so the row is created through the owner role: runtime roles have no approvals DML
+        # since migration 0009 (see test_approval_state_machine.py).
+        with pytest.raises(pg_errors.UniqueViolation), _connect("NABDBOT_TEST_OWNER_DSN") as owner_conn:
+            with owner_conn.transaction():
+                with owner_conn.cursor() as cur:
                     _set_local_user(cur, user_a["user_id"])
                     cur.execute(
                         """
@@ -915,10 +917,11 @@ def test_composite_fk_prevents_cross_tenant_reference(
                         (user_b["conversation_id"], user_b["user_id"], user_a["run_id"]),
                     )
 
-        # User B cannot create an approval referencing User A's run_id
-        with pytest.raises(pg_errors.ForeignKeyViolation):
-            with conn.transaction():
-                with conn.cursor() as cur:
+        # User B cannot create an approval referencing User A's run_id (composite FK;
+        # row creation goes through the owner role, runtime roles have no approvals DML).
+        with pytest.raises(pg_errors.ForeignKeyViolation), _connect("NABDBOT_TEST_OWNER_DSN") as owner_conn:
+            with owner_conn.transaction():
+                with owner_conn.cursor() as cur:
                     _set_local_user(cur, user_b["user_id"])
                     cur.execute(
                         """
@@ -1035,7 +1038,9 @@ def test_approvals_tool_fk_action_hash_and_scoped_idempotency(
     user_a = seeded_tenants["a"]
     user_b = seeded_tenants["b"]
 
-    with _connect("NABDBOT_TEST_APP_DSN") as conn:
+    # Table-level constraints are exercised through the owner role; runtime roles have
+    # no INSERT/UPDATE/DELETE on approvals since migration 0009.
+    with _connect("NABDBOT_TEST_OWNER_DSN") as conn:
         # Unregistered tool_name must fail FK to public.tools(name)
         with pytest.raises(pg_errors.ForeignKeyViolation):
             with conn.transaction():
