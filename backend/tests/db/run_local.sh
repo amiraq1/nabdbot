@@ -111,7 +111,8 @@ for sql_file in \
     "${MIGRATIONS_DIR}/0004_auth_sessions.sql" \
     "${MIGRATIONS_DIR}/0005_approvals_gateway.sql" \
     "${MIGRATIONS_DIR}/0006_audit_recovery.sql" \
-    "${MIGRATIONS_DIR}/0007_audit_hardening.sql"; do
+    "${MIGRATIONS_DIR}/0007_audit_hardening.sql" \
+    "${MIGRATIONS_DIR}/0008_outbox_hardening.sql"; do
     docker exec -i "${CONTAINER_NAME}" \
         psql -v ON_ERROR_STOP=1 -U "${PG_SUPERUSER}" -d "${PG_DB}" < "${sql_file}"
 done

@@ -68,13 +68,13 @@ PR5_INVOKER_FUNCTIONS = (
     "compute_audit_entry_hash",
     "scrub_audit_metadata",
     "outbox_enforce_state_machine",
-    "claim_outbox",
-    "complete_outbox",
 )
 
 PR5_DEFINER_FUNCTIONS = (
     "record_audit_intent",
     "record_audit_outcome",
+    "claim_outbox",
+    "complete_outbox",
     "purge_run_events",
     "purge_audit_log",
     "delete_user_account",
@@ -268,8 +268,13 @@ def test_pr5_rls_metadata_views_and_function_grants() -> None:
                         with conn.cursor() as cur:
                             cur.execute(sql, params)
 
-    # Worker-only functions must be denied to app, audit, and admin
-    for env_var in ("NABDBOT_TEST_APP_DSN", "NABDBOT_TEST_AUDIT_DSN", "NABDBOT_TEST_ADMIN_DSN"):
+    # Worker-only functions must be denied to owner (session_user check), app, audit, and admin
+    for env_var in (
+        "NABDBOT_TEST_OWNER_DSN",
+        "NABDBOT_TEST_APP_DSN",
+        "NABDBOT_TEST_AUDIT_DSN",
+        "NABDBOT_TEST_ADMIN_DSN",
+    ):
         with _connect(env_var) as conn:
             for sql, params in (
                 ("SELECT * FROM public.claim_outbox(5, 60)", ()),
@@ -1851,14 +1856,15 @@ def test_abuse_outbox_resurrection_fails(
                     (id_fail, *claimed[id_fail]),
                 ).fetchone() == (True,)
 
-        # Resurrection via direct UPDATE or complete_outbox must fail with CheckViolation
+        # Resurrection via direct UPDATE is blocked at privilege layer (InsufficientPrivilege),
+        # while complete_outbox and owner-level UPDATE are blocked by state-machine CheckViolation
         for target_id, target_status in (
             (id_deliv, "pending"),
             (id_deliv, "failed"),
             (id_fail, "pending"),
             (id_fail, "delivered"),
         ):
-            with pytest.raises(pg_errors.CheckViolation):
+            with pytest.raises(pg_errors.InsufficientPrivilege):
                 with worker_conn.transaction():
                     with worker_conn.cursor() as cur:
                         _set_local_user(cur, user_a["user_id"])
@@ -1876,11 +1882,22 @@ def test_abuse_outbox_resurrection_fails(
                             (target_id, target_status, claimed[target_id][1]),
                         )
 
-        # App role direct UPDATE resurrection is also blocked by trigger
+        # App role direct UPDATE resurrection is also blocked by privilege revocation
         with _connect("NABDBOT_TEST_APP_DSN") as app_conn:
-            with pytest.raises(pg_errors.CheckViolation):
+            with pytest.raises(pg_errors.InsufficientPrivilege):
                 with app_conn.transaction():
                     with app_conn.cursor() as cur:
+                        _set_local_user(cur, user_a["user_id"])
+                        cur.execute(
+                            "UPDATE public.outbox SET status = 'pending' WHERE id = %s",
+                            (id_deliv,),
+                        )
+
+        # Table owner direct UPDATE resurrection remains blocked by trigger as defense-in-depth
+        with _connect("NABDBOT_TEST_OWNER_DSN") as owner_conn:
+            with pytest.raises(pg_errors.CheckViolation):
+                with owner_conn.transaction():
+                    with owner_conn.cursor() as cur:
                         _set_local_user(cur, user_a["user_id"])
                         cur.execute(
                             "UPDATE public.outbox SET status = 'pending' WHERE id = %s",
@@ -2025,4 +2042,139 @@ def test_abuse_outbox_complete_without_claim_fails(
                     (item2_id, new_token),
                 )
                 assert cur.fetchone() == (True,)
+
+
+def test_abuse_outbox_direct_update_and_delete_denied(
+    seeded_audit_tenants: dict[str, dict[str, Any]],
+) -> None:
+    """Outbox direct UPDATE/DELETE bypasses are denied; claim_outbox/complete_outbox SECURITY DEFINER remain functional."""
+    user_a = seeded_audit_tenants["a"]
+    original_payload = {"action": "notify", "amount": 10}
+
+    # Verify claim_outbox and complete_outbox are SECURITY DEFINER owned by nabdbot_owner with pinned search_path
+    with _connect("NABDBOT_TEST_APP_DSN") as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT p.proname, p.prosecdef, r.rolname, p.proconfig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    JOIN pg_roles r ON r.oid = p.proowner
+                    WHERE n.nspname = 'public'
+                      AND p.proname IN ('claim_outbox', 'complete_outbox')
+                    """
+                )
+                fn_meta = {row[0]: row[1:] for row in cur.fetchall()}
+                assert set(fn_meta) == {"claim_outbox", "complete_outbox"}
+                for fn_name, (secdef, owner, cfg) in fn_meta.items():
+                    assert secdef is True, f"{fn_name} must be SECURITY DEFINER"
+                    assert owner == "nabdbot_owner", f"{fn_name} must be owned by nabdbot_owner"
+                    assert any(c.startswith("search_path=") for c in (cfg or [])), (
+                        f"{fn_name} must pin search_path"
+                    )
+
+    # INSERT and SELECT as app still work under FORCE RLS
+    with _connect("NABDBOT_TEST_APP_DSN") as app_conn:
+        with app_conn.transaction():
+            with app_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute(
+                    """
+                    INSERT INTO public.outbox (user_id, run_id, topic, payload, available_at)
+                    VALUES (%s, %s, 'job.hardened', %s::jsonb, now() - INTERVAL '1 second')
+                    RETURNING id
+                    """,
+                    (user_a["user_id"], user_a["run_id"], json.dumps(original_payload)),
+                )
+                item_id = cur.fetchone()[0]
+
+                cur.execute(
+                    "SELECT status, payload FROM public.outbox WHERE id = %s",
+                    (item_id,),
+                )
+                assert cur.fetchone() == ("pending", original_payload)
+
+    # Direct UPDATE on pending payload/status/lease and direct DELETE/TRUNCATE fail for runtime/audit/admin roles
+    for env_var in (
+        "NABDBOT_TEST_APP_DSN",
+        "NABDBOT_TEST_WORKER_DSN",
+        "NABDBOT_TEST_AUDIT_DSN",
+        "NABDBOT_TEST_ADMIN_DSN",
+    ):
+        with _connect(env_var) as conn:
+            for sql, params in (
+                (
+                    "UPDATE public.outbox SET payload = '{\"tampered\": true}'::jsonb WHERE id = %s",
+                    (item_id,),
+                ),
+                (
+                    "UPDATE public.outbox SET status = 'delivered' WHERE id = %s",
+                    (item_id,),
+                ),
+                (
+                    "UPDATE public.outbox SET lease_owner = 'rogue', lease_token = %s, lease_expires_at = now() + INTERVAL '5 minutes' WHERE id = %s",
+                    (uuid.uuid4(), item_id),
+                ),
+                (
+                    "DELETE FROM public.outbox WHERE id = %s",
+                    (item_id,),
+                ),
+                (
+                    "TRUNCATE TABLE public.outbox",
+                    (),
+                ),
+            ):
+                with pytest.raises(pg_errors.InsufficientPrivilege):
+                    with conn.transaction():
+                        with conn.cursor() as cur:
+                            _set_local_user(cur, user_a["user_id"])
+                            cur.execute(sql, params)
+
+    # Non-worker roles (including nabdbot_owner) cannot execute claim_outbox or complete_outbox
+    for env_var in (
+        "NABDBOT_TEST_OWNER_DSN",
+        "NABDBOT_TEST_APP_DSN",
+        "NABDBOT_TEST_AUDIT_DSN",
+        "NABDBOT_TEST_ADMIN_DSN",
+    ):
+        with _connect(env_var) as conn:
+            for sql, params in (
+                ("SELECT * FROM public.claim_outbox(5, 60, 'rogue')", ()),
+                ("SELECT public.complete_outbox(%s, 'delivered', 0, 'rogue', %s)", (item_id, uuid.uuid4())),
+            ):
+                with pytest.raises(pg_errors.InsufficientPrivilege):
+                    with conn.transaction():
+                        with conn.cursor() as cur:
+                            _set_local_user(cur, user_a["user_id"])
+                            cur.execute(sql, params)
+
+    # Worker can still claim and complete via SECURITY DEFINER functions; payload remains intact
+    with _connect("NABDBOT_TEST_WORKER_DSN") as worker_conn:
+        with worker_conn.transaction():
+            with worker_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute(
+                    "SELECT id, payload, status, lease_owner, lease_token FROM public.claim_outbox(5, 60, 'worker-secdef')"
+                )
+                claimed_rows = cur.fetchall()
+                assert len(claimed_rows) == 1
+                claimed_id, claimed_payload, claimed_status, owner_val, token_val = claimed_rows[0]
+                assert claimed_id == item_id
+                assert claimed_payload == original_payload
+                assert claimed_status == "pending"
+                assert owner_val == "worker-secdef"
+                assert token_val is not None
+
+                cur.execute(
+                    "SELECT public.complete_outbox(%s, 'delivered', 0, %s, %s)",
+                    (item_id, owner_val, token_val),
+                )
+                assert cur.fetchone() == (True,)
+
+                cur.execute(
+                    "SELECT status, payload, lease_owner, lease_token, completed_at IS NOT NULL FROM public.outbox WHERE id = %s",
+                    (item_id,),
+                )
+                assert cur.fetchone() == ("delivered", original_payload, None, None, True)
 
