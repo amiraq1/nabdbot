@@ -63,5 +63,8 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
+    // Lottie Compose (Apache-2.0) for future mascot and icon animations.
+    implementation("com.airbnb.android:lottie-compose:6.7.1")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
