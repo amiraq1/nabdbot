@@ -2,7 +2,6 @@ package com.amnabd.nabdbot.ui.screens
 
 import android.animation.ValueAnimator
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -555,7 +554,7 @@ fun OnboardingScreen(
                     )
                 }
 
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = showSpeechBubble,
                     enter = if (reduceMotion) {
                         fadeIn(tween(180))
