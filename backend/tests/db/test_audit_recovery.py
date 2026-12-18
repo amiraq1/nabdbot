@@ -53,6 +53,7 @@ except ImportError as exc:
         reason="psycopg is required to run PostgreSQL audit/recovery tests",
     )
 from psycopg import errors as pg_errors  # noqa: E402
+from psycopg.types.json import Jsonb  # noqa: E402
 
 
 PR5_TABLES = (
@@ -968,7 +969,8 @@ def test_account_deletion_cascade_idempotent_and_zero_pii_tombstone(
     token_a = uuid.uuid4()
     approval_a = uuid.uuid4()
 
-    created_web_fetch = False
+    tool_name = f"del_test_tool_{uuid.uuid4().hex[:12]}"
+    created_tool = False
     with _connect("NABDBOT_TEST_ADMIN_DSN") as admin_conn:
         with admin_conn.transaction():
             with admin_conn.cursor() as cur:
@@ -977,12 +979,12 @@ def test_account_deletion_cascade_idempotent_and_zero_pii_tombstone(
                     INSERT INTO public.tools (
                         name, min_scope, allowed_modes, requires_approval, is_enabled, schema_version
                     )
-                    VALUES ('web_fetch', 'P0', ARRAY['execute']::TEXT[], true, true, 1)
-                    ON CONFLICT (name) DO NOTHING
+                    VALUES (%s, 'P0', ARRAY['execute']::TEXT[], true, true, 1)
                     RETURNING name
-                    """
+                    """,
+                    (tool_name,),
                 )
-                created_web_fetch = cur.fetchone() is not None
+                created_tool = cur.fetchone() is not None
 
     try:
         with _connect("NABDBOT_TEST_OWNER_DSN") as owner_conn:
@@ -1037,9 +1039,9 @@ def test_account_deletion_cascade_idempotent_and_zero_pii_tombstone(
                                 id, run_id, user_id, tool_name, tool_schema_version,
                                 action_hash, idempotency_key, status
                             )
-                            VALUES (%s, %s, %s, 'web_fetch', 1, %s, %s, 'pending')
+                            VALUES (%s, %s, %s, %s, 1, %s, %s, 'pending')
                             """,
-                            (aid, run_id, uid, _sha256_hex(f"act-{uid}"), f"del-apr-{uid}"),
+                            (aid, run_id, uid, tool_name, _sha256_hex(f"act-{uid}"), f"del-apr-{uid}"),
                         )
                         cur.execute(
                             """
@@ -1196,17 +1198,21 @@ def test_account_deletion_cascade_idempotent_and_zero_pii_tombstone(
                     )
                     assert cur.fetchone()[0] == 0
     finally:
-        if created_web_fetch:
-            # Remove User B's temporary approval referencing web_fetch first if needed
+        if created_tool:
+            # Remove approvals referencing the test tool for both users before deleting the tool row
             with _connect("NABDBOT_TEST_OWNER_DSN") as owner_conn:
-                with owner_conn.transaction():
-                    with owner_conn.cursor() as cur:
-                        _set_local_user(cur, user_b["user_id"])
-                        cur.execute("DELETE FROM public.approvals WHERE user_id = %s", (user_b["user_id"],))
+                for uid in (user_a["user_id"], user_b["user_id"]):
+                    with owner_conn.transaction():
+                        with owner_conn.cursor() as cur:
+                            _set_local_user(cur, uid)
+                            cur.execute(
+                                "DELETE FROM public.approvals WHERE user_id = %s AND tool_name = %s",
+                                (uid, tool_name),
+                            )
             with _connect("NABDBOT_TEST_ADMIN_DSN") as admin_conn:
                 with admin_conn.transaction():
                     with admin_conn.cursor() as cur:
-                        cur.execute("DELETE FROM public.tools WHERE name = 'web_fetch'")
+                        cur.execute("DELETE FROM public.tools WHERE name = %s", (tool_name,))
 
 
 def test_app_role_cannot_update_or_delete_audit_log(
@@ -1451,6 +1457,46 @@ def test_abuse_truncated_audit_chain_invalid(
                     cur.execute("DELETE FROM public.audit_log WHERE user_id = %s", (user_a["user_id"],))
 
 
+def _rechain_audit_rows(
+    cur: psycopg.Cursor,
+    row_ids: list[int],
+    initial_prev_hash: str,
+) -> dict[int, str]:
+    """Recompute and persist consistent hash-chain links for the given audit_log IDs."""
+    cur.execute(
+        """
+        SELECT id, sequence, user_id, correlation_id, actor_type, phase,
+               action, resource_type, resource_id, run_id, action_id,
+               idempotency_key, outcome, metadata, request_id, created_at
+        FROM public.audit_log
+        WHERE id = ANY(%s)
+        ORDER BY sequence ASC
+        """,
+        (row_ids,),
+    )
+    prev_h = initial_prev_hash
+    hashes_by_seq: dict[int, str] = {}
+    for r in cur.fetchall():
+        params = list(r[1:])
+        params[12] = Jsonb(params[12]) if params[12] is not None else None
+        cur.execute(
+            """
+            SELECT public.compute_audit_entry_hash(
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
+            """,
+            (prev_h, *params),
+        )
+        new_h = cur.fetchone()[0]
+        cur.execute(
+            "UPDATE public.audit_log SET prev_hash = %s, entry_hash = %s WHERE id = %s",
+            (prev_h, new_h, r[0]),
+        )
+        hashes_by_seq[r[1]] = new_h
+        prev_h = new_h
+    return hashes_by_seq
+
+
 def test_abuse_audit_purge_checkpoint_valid(
     seeded_audit_tenants: dict[str, dict[str, Any]],
 ) -> None:
@@ -1491,35 +1537,8 @@ def test_abuse_audit_purge_checkpoint_valid(
                         """,
                         (row_ids[:2],),
                     )
-                    cur.execute(
-                        """
-                        SELECT id, sequence, user_id, correlation_id, actor_type, phase,
-                               action, resource_type, resource_id, run_id, action_id,
-                               idempotency_key, outcome, metadata, request_id, created_at
-                        FROM public.audit_log
-                        WHERE id = ANY(%s)
-                        ORDER BY sequence ASC
-                        """,
-                        (row_ids,),
-                    )
-                    prev_h = "0" * 64
-                    for r in cur.fetchall():
-                        cur.execute(
-                            """
-                            SELECT public.compute_audit_entry_hash(
-                                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                            )
-                            """,
-                            (prev_h, *r[1:]),
-                        )
-                        new_h = cur.fetchone()[0]
-                        cur.execute(
-                            "UPDATE public.audit_log SET prev_hash = %s, entry_hash = %s WHERE id = %s",
-                            (prev_h, new_h, r[0]),
-                        )
-                        if r[1] == 2:
-                            hash_seq_2 = new_h
-                        prev_h = new_h
+                    hashes_first = _rechain_audit_rows(cur, row_ids, "0" * 64)
+                    hash_seq_2 = hashes_first[2]
 
         # Purge rows > 180d as nabdbot_admin
         with _connect("NABDBOT_TEST_ADMIN_DSN") as admin_conn:
@@ -1567,35 +1586,8 @@ def test_abuse_audit_purge_checkpoint_valid(
                         """,
                         (row_ids[2:],),
                     )
-                    cur.execute(
-                        """
-                        SELECT id, sequence, user_id, correlation_id, actor_type, phase,
-                               action, resource_type, resource_id, run_id, action_id,
-                               idempotency_key, outcome, metadata, request_id, created_at
-                        FROM public.audit_log
-                        WHERE id = ANY(%s)
-                        ORDER BY sequence ASC
-                        """,
-                        (row_ids[2:],),
-                    )
-                    prev_h = hash_seq_2
-                    for r in cur.fetchall():
-                        cur.execute(
-                            """
-                            SELECT public.compute_audit_entry_hash(
-                                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                            )
-                            """,
-                            (prev_h, *r[1:]),
-                        )
-                        new_h = cur.fetchone()[0]
-                        cur.execute(
-                            "UPDATE public.audit_log SET prev_hash = %s, entry_hash = %s WHERE id = %s",
-                            (prev_h, new_h, r[0]),
-                        )
-                        if r[1] == 4:
-                            hash_seq_4 = new_h
-                        prev_h = new_h
+                    hashes_second = _rechain_audit_rows(cur, row_ids[2:], hash_seq_2)
+                    hash_seq_4 = hashes_second[4]
 
         with _connect("NABDBOT_TEST_ADMIN_DSN") as admin_conn:
             with admin_conn.transaction():

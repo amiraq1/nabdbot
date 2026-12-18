@@ -75,6 +75,17 @@ GRANT UPDATE (
     anonymized_at
 ) ON TABLE public.audit_log TO nabdbot_owner;
 
+DROP POLICY IF EXISTS audit_log_owner_anonymize_select ON public.audit_log;
+CREATE POLICY audit_log_owner_anonymize_select
+    ON public.audit_log
+    FOR SELECT
+    TO nabdbot_owner
+    USING (
+        pg_catalog.current_setting('app.account_deletion', true) = 'true'
+        AND user_id IS NULL
+        AND anonymized = true
+    );
+
 DROP POLICY IF EXISTS audit_log_owner_anonymize_update ON public.audit_log;
 CREATE POLICY audit_log_owner_anonymize_update
     ON public.audit_log
