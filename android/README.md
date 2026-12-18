@@ -14,7 +14,7 @@
 - **حالة الأمان الحالية للهيكل التجريبي:** لا يوجد أي كود شبكة، ولا أسرار، ولا أذونات (`<uses-permission>` غير موجود)، ولا `FLAG_SECURE` في هذه المرحلة التجريبية.
 
 ### تعليمات البناء (`Build Instructions`)
-1. تأكد من تثبيت **JDK 17** و**Android SDK Platform 34** (`platforms;android-34` و`build-tools;34.0.0`)، وضبط `ANDROID_HOME` (أو `sdk.dir` في `android/local.properties` غير المتتبع في Git).
+1. تأكد من تثبيت **JDK 17** و**Android SDK Platform 35** (`platforms;android-35` و`build-tools;35.0.0`)، وضبط `ANDROID_HOME` (أو `sdk.dir` في `android/local.properties` غير المتتبع في Git).
 2. شغّل البناء من مجلد `android/`:
    ```bash
    cd android

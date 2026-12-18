@@ -139,18 +139,19 @@ class TestStdlibAndTimingsContract(unittest.TestCase):
 
         # load_egress_policy rejects float/bool in JSON rather than truncating with int()
         for bad_val in (2.9, True):
-            with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as tmp:
-                tmp.write(
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir) / "timings.json"
+                tmp_path.write_text(
                     '{"egress_proxy": {'
                     '"request_timeout_seconds": 15, '
                     f'"max_redirects": {"true" if bad_val is True else bad_val}, '
                     '"max_response_bytes": 2097152, '
                     '"max_decompression_ratio": 10, '
-                    '"allowed_ports": [80, 443]}}'
+                    '"allowed_ports": [80, 443]}}',
+                    encoding="utf-8",
                 )
-                tmp.flush()
                 with self.assertRaises(ValueError):
-                    load_egress_policy(tmp.name)
+                    load_egress_policy(tmp_path)
 
 
 class TestURLValidation(unittest.TestCase):
