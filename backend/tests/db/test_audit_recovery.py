@@ -53,10 +53,12 @@ except ImportError as exc:
         reason="psycopg is required to run PostgreSQL audit/recovery tests",
     )
 from psycopg import errors as pg_errors  # noqa: E402
+from psycopg.types.json import Jsonb  # noqa: E402
 
 
 PR5_TABLES = (
     "audit_log",
+    "audit_checkpoints",
     "run_events",
     "outbox",
     "deleted_accounts_tombstone",
@@ -64,13 +66,15 @@ PR5_TABLES = (
 
 PR5_INVOKER_FUNCTIONS = (
     "compute_audit_entry_hash",
-    "record_audit_intent",
-    "record_audit_outcome",
+    "scrub_audit_metadata",
+    "outbox_enforce_state_machine",
     "claim_outbox",
     "complete_outbox",
 )
 
 PR5_DEFINER_FUNCTIONS = (
+    "record_audit_intent",
+    "record_audit_outcome",
     "purge_run_events",
     "purge_audit_log",
     "delete_user_account",
@@ -343,22 +347,24 @@ def test_audit_fail_closed_and_hash_chain_continuity(
                         (corr_1,),
                     )
 
-        # 4) Invalid SHA-256 hex hashes rejected by CHECK constraint
-        for bad_hash in ("A" * 64, "z" * 64, "deadbeef"):
-            with pytest.raises(pg_errors.CheckViolation):
-                with conn.transaction():
-                    with conn.cursor() as cur:
-                        _set_local_user(cur, user_a["user_id"])
-                        cur.execute(
-                            """
-                            INSERT INTO public.audit_log (
-                                user_id, actor_type, phase, action, resource_type,
-                                outcome, sequence, prev_hash, entry_hash
+        # 4) Invalid SHA-256 hex hashes rejected by CHECK constraint (tested via owner role
+        # because direct INSERT into audit_log is revoked from nabdbot_app)
+        with _connect("NABDBOT_TEST_OWNER_DSN") as owner_conn:
+            for bad_hash in ("A" * 64, "z" * 64, "deadbeef"):
+                with pytest.raises(pg_errors.CheckViolation):
+                    with owner_conn.transaction():
+                        with owner_conn.cursor() as cur:
+                            _set_local_user(cur, user_a["user_id"])
+                            cur.execute(
+                                """
+                                INSERT INTO public.audit_log (
+                                    user_id, actor_type, phase, action, resource_type,
+                                    outcome, sequence, prev_hash, entry_hash
+                                )
+                                VALUES (%s, 'worker', 'intent', 'bad_hash', 'tool', 'pending', 999, %s, %s)
+                                """,
+                                (user_a["user_id"], "0" * 64, bad_hash),
                             )
-                            VALUES (%s, 'worker', 'intent', 'bad_hash', 'tool', 'pending', 999, %s, %s)
-                            """,
-                            (user_a["user_id"], "0" * 64, bad_hash),
-                        )
 
         # 5) Build a 4-entry continuous chain: intent_1 -> outcome_1 -> intent_2 -> outcome_2
         with conn.transaction():
@@ -963,7 +969,8 @@ def test_account_deletion_cascade_idempotent_and_zero_pii_tombstone(
     token_a = uuid.uuid4()
     approval_a = uuid.uuid4()
 
-    created_web_fetch = False
+    tool_name = f"del_test_tool_{uuid.uuid4().hex[:12]}"
+    created_tool = False
     with _connect("NABDBOT_TEST_ADMIN_DSN") as admin_conn:
         with admin_conn.transaction():
             with admin_conn.cursor() as cur:
@@ -972,12 +979,12 @@ def test_account_deletion_cascade_idempotent_and_zero_pii_tombstone(
                     INSERT INTO public.tools (
                         name, min_scope, allowed_modes, requires_approval, is_enabled, schema_version
                     )
-                    VALUES ('web_fetch', 'P0', ARRAY['execute']::TEXT[], true, true, 1)
-                    ON CONFLICT (name) DO NOTHING
+                    VALUES (%s, 'P0', ARRAY['execute']::TEXT[], true, true, 1)
                     RETURNING name
-                    """
+                    """,
+                    (tool_name,),
                 )
-                created_web_fetch = cur.fetchone() is not None
+                created_tool = cur.fetchone() is not None
 
     try:
         with _connect("NABDBOT_TEST_OWNER_DSN") as owner_conn:
@@ -1032,9 +1039,9 @@ def test_account_deletion_cascade_idempotent_and_zero_pii_tombstone(
                                 id, run_id, user_id, tool_name, tool_schema_version,
                                 action_hash, idempotency_key, status
                             )
-                            VALUES (%s, %s, %s, 'web_fetch', 1, %s, %s, 'pending')
+                            VALUES (%s, %s, %s, %s, 1, %s, %s, 'pending')
                             """,
-                            (aid, run_id, uid, _sha256_hex(f"act-{uid}"), f"del-apr-{uid}"),
+                            (aid, run_id, uid, tool_name, _sha256_hex(f"act-{uid}"), f"del-apr-{uid}"),
                         )
                         cur.execute(
                             """
@@ -1191,17 +1198,21 @@ def test_account_deletion_cascade_idempotent_and_zero_pii_tombstone(
                     )
                     assert cur.fetchone()[0] == 0
     finally:
-        if created_web_fetch:
-            # Remove User B's temporary approval referencing web_fetch first if needed
+        if created_tool:
+            # Remove approvals referencing the test tool for both users before deleting the tool row
             with _connect("NABDBOT_TEST_OWNER_DSN") as owner_conn:
-                with owner_conn.transaction():
-                    with owner_conn.cursor() as cur:
-                        _set_local_user(cur, user_b["user_id"])
-                        cur.execute("DELETE FROM public.approvals WHERE user_id = %s", (user_b["user_id"],))
+                for uid in (user_a["user_id"], user_b["user_id"]):
+                    with owner_conn.transaction():
+                        with owner_conn.cursor() as cur:
+                            _set_local_user(cur, uid)
+                            cur.execute(
+                                "DELETE FROM public.approvals WHERE user_id = %s AND tool_name = %s",
+                                (uid, tool_name),
+                            )
             with _connect("NABDBOT_TEST_ADMIN_DSN") as admin_conn:
                 with admin_conn.transaction():
                     with admin_conn.cursor() as cur:
-                        cur.execute("DELETE FROM public.tools WHERE name = 'web_fetch'")
+                        cur.execute("DELETE FROM public.tools WHERE name = %s", (tool_name,))
 
 
 def test_app_role_cannot_update_or_delete_audit_log(
@@ -1237,4 +1248,781 @@ def test_app_role_cannot_update_or_delete_audit_log(
                 with conn.cursor() as cur:
                     _set_local_user(cur, user_a["user_id"])
                     cur.execute("TRUNCATE TABLE public.audit_log")
+
+
+# ---------------------------------------------------------------------------
+# PR-5 Adversarial Audit Hardening Abuse Tests (H1, H2, M1, M2, M3)
+# ---------------------------------------------------------------------------
+
+
+def test_abuse_audit_direct_insert_fails(
+    seeded_audit_tenants: dict[str, dict[str, Any]],
+) -> None:
+    """H1: Direct INSERT into audit_log and sequence advancement fail for app, worker, audit, and admin."""
+    user_a = seeded_audit_tenants["a"]
+
+    for env_var in (
+        "NABDBOT_TEST_APP_DSN",
+        "NABDBOT_TEST_WORKER_DSN",
+        "NABDBOT_TEST_AUDIT_DSN",
+        "NABDBOT_TEST_ADMIN_DSN",
+    ):
+        with _connect(env_var) as conn:
+            with pytest.raises(pg_errors.InsufficientPrivilege):
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        _set_local_user(cur, user_a["user_id"])
+                        cur.execute(
+                            """
+                            INSERT INTO public.audit_log (
+                                user_id, actor_type, phase, action, resource_type,
+                                outcome, sequence, prev_hash, entry_hash
+                            )
+                            VALUES (%s, 'user', 'intent', 'direct_bypass', 'tool', 'pending', 1, %s, %s)
+                            """,
+                            (user_a["user_id"], "0" * 64, "a" * 64),
+                        )
+
+            with pytest.raises(pg_errors.InsufficientPrivilege):
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT nextval('public.audit_log_id_seq')")
+
+    # Verify record_audit_intent/outcome are SECURITY DEFINER owned by nabdbot_owner
+    with _connect("NABDBOT_TEST_APP_DSN") as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT p.proname, p.prosecdef, r.rolname, p.proconfig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    JOIN pg_roles r ON r.oid = p.proowner
+                    WHERE n.nspname = 'public'
+                      AND p.proname IN ('record_audit_intent', 'record_audit_outcome')
+                    """
+                )
+                rows = {row[0]: row[1:] for row in cur.fetchall()}
+                assert set(rows) == {"record_audit_intent", "record_audit_outcome"}
+                for fn_name, (secdef, owner, cfg) in rows.items():
+                    assert secdef is True, f"{fn_name} must be SECURITY DEFINER"
+                    assert owner == "nabdbot_owner", f"{fn_name} must be owned by nabdbot_owner"
+                    assert any(c.startswith("search_path=") for c in (cfg or [])), (
+                        f"{fn_name} must pin search_path"
+                    )
+
+    # Even nabdbot_owner cannot invoke app-only record_audit_intent directly
+    with _connect("NABDBOT_TEST_OWNER_DSN") as owner_conn:
+        with pytest.raises(pg_errors.InsufficientPrivilege):
+            with owner_conn.transaction():
+                with owner_conn.cursor() as cur:
+                    _set_local_user(cur, user_a["user_id"])
+                    cur.execute(
+                        "SELECT * FROM public.record_audit_intent(%s, 'user', 'owner_call', 'tool')",
+                        (uuid.uuid4(),),
+                    )
+
+
+def test_abuse_audit_forged_row_impossible(
+    seeded_audit_tenants: dict[str, dict[str, Any]],
+) -> None:
+    """H1: Runtime roles cannot forge audit hashes/sequences, spoof another user's outcome, or forge checkpoints."""
+    user_a = seeded_audit_tenants["a"]
+    user_b = seeded_audit_tenants["b"]
+    corr_a = uuid.uuid4()
+
+    with _connect("NABDBOT_TEST_APP_DSN") as conn:
+        # User A records a legitimate intent
+        with conn.transaction():
+            with conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute(
+                    """
+                    SELECT sequence, prev_hash, entry_hash
+                    FROM public.record_audit_intent(%s, 'user', 'gmail_send', 'connector')
+                    """,
+                    (corr_a,),
+                )
+                seq, prev_h, entry_h = cur.fetchone()
+                assert seq == 1
+                assert prev_h == "0" * 64
+                assert len(entry_h) == 64
+
+        # User B cannot forge an outcome pairing with User A's correlation_id
+        with pytest.raises(pg_errors.ForeignKeyViolation):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _set_local_user(cur, user_b["user_id"])
+                    cur.execute(
+                        "SELECT * FROM public.record_audit_outcome(%s, 'success')",
+                        (corr_a,),
+                    )
+
+        # App cannot insert a forged checkpoint row into audit_checkpoints
+        with pytest.raises(pg_errors.InsufficientPrivilege):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _set_local_user(cur, user_a["user_id"])
+                    cur.execute(
+                        """
+                        INSERT INTO public.audit_checkpoints (user_id, chain_id, up_to_sequence, entry_hash)
+                        VALUES (%s, %s, 5, %s)
+                        """,
+                        (user_a["user_id"], user_a["user_id"], "b" * 64),
+                    )
+
+
+def test_abuse_truncated_audit_chain_invalid(
+    seeded_audit_tenants: dict[str, dict[str, Any]],
+) -> None:
+    """H2: Deleting the prefix of an audit chain without a checkpoint anchor is flagged 'truncated_chain'."""
+    su_dsn = _get_dsn("NABDBOT_TEST_SUPERUSER_DSN")
+    user_a = seeded_audit_tenants["a"]
+    corr_1 = uuid.uuid4()
+    corr_2 = uuid.uuid4()
+    row_ids: list[int] = []
+
+    with _connect("NABDBOT_TEST_APP_DSN") as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                for corr in (corr_1, corr_2):
+                    cur.execute(
+                        "SELECT audit_id FROM public.record_audit_intent(%s, 'worker', 'web_fetch', 'tool')",
+                        (corr,),
+                    )
+                    row_ids.append(cur.fetchone()[0])
+                    cur.execute(
+                        "SELECT audit_id FROM public.record_audit_outcome(%s, 'success')",
+                        (corr,),
+                    )
+                    row_ids.append(cur.fetchone()[0])
+
+    try:
+        # Truncate rows 1 and 2 directly without a checkpoint anchor
+        with psycopg.connect(su_dsn, autocommit=False) as su_conn:
+            with su_conn.transaction():
+                with su_conn.cursor() as cur:
+                    cur.execute(
+                        "DELETE FROM public.audit_log WHERE id = ANY(%s)",
+                        (row_ids[:2],),
+                    )
+
+        with _connect("NABDBOT_TEST_AUDIT_DSN") as audit_conn:
+            with audit_conn.transaction():
+                with audit_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT sequence, is_valid, verification_status
+                        FROM public.audit_log_chain_verification
+                        WHERE id = ANY(%s)
+                        ORDER BY sequence ASC
+                        """,
+                        (row_ids[2:],),
+                    )
+                    assert cur.fetchall() == [
+                        (3, False, "truncated_chain"),
+                        (4, True, "ok"),
+                    ]
+
+        # Even if a checkpoint exists at seq 1 (mismatching first visible seq 3), it flags truncated_chain
+        with psycopg.connect(su_dsn, autocommit=False) as su_conn:
+            with su_conn.transaction():
+                with su_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO public.audit_checkpoints (user_id, chain_id, up_to_sequence, entry_hash)
+                        VALUES (%s, %s, 1, %s)
+                        """,
+                        (user_a["user_id"], user_a["user_id"], "c" * 64),
+                    )
+
+        with _connect("NABDBOT_TEST_AUDIT_DSN") as audit_conn:
+            with audit_conn.transaction():
+                with audit_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT sequence, is_valid, verification_status
+                        FROM public.audit_log_chain_verification
+                        WHERE id = %s
+                        """,
+                        (row_ids[2],),
+                    )
+                    assert cur.fetchone() == (3, False, "truncated_chain")
+    finally:
+        with psycopg.connect(su_dsn, autocommit=False) as su_conn:
+            with su_conn.transaction():
+                with su_conn.cursor() as cur:
+                    cur.execute("DELETE FROM public.audit_checkpoints WHERE chain_id = %s", (user_a["user_id"],))
+                    cur.execute("DELETE FROM public.audit_log WHERE user_id = %s", (user_a["user_id"],))
+
+
+def _rechain_audit_rows(
+    cur: psycopg.Cursor,
+    row_ids: list[int],
+    initial_prev_hash: str,
+) -> dict[int, str]:
+    """Recompute and persist consistent hash-chain links for the given audit_log IDs."""
+    cur.execute(
+        """
+        SELECT id, sequence, user_id, correlation_id, actor_type, phase,
+               action, resource_type, resource_id, run_id, action_id,
+               idempotency_key, outcome, metadata, request_id, created_at
+        FROM public.audit_log
+        WHERE id = ANY(%s)
+        ORDER BY sequence ASC
+        """,
+        (row_ids,),
+    )
+    prev_h = initial_prev_hash
+    hashes_by_seq: dict[int, str] = {}
+    for r in cur.fetchall():
+        params = list(r[1:])
+        params[12] = Jsonb(params[12]) if params[12] is not None else None
+        cur.execute(
+            """
+            SELECT public.compute_audit_entry_hash(
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
+            """,
+            (prev_h, *params),
+        )
+        new_h = cur.fetchone()[0]
+        cur.execute(
+            "UPDATE public.audit_log SET prev_hash = %s, entry_hash = %s WHERE id = %s",
+            (prev_h, new_h, r[0]),
+        )
+        hashes_by_seq[r[1]] = new_h
+        prev_h = new_h
+    return hashes_by_seq
+
+
+def test_abuse_audit_purge_checkpoint_valid(
+    seeded_audit_tenants: dict[str, dict[str, Any]],
+) -> None:
+    """H2: purge_audit_log writes a checkpoint anchor before deleting so remaining and future chains verify ok."""
+    su_dsn = _get_dsn("NABDBOT_TEST_SUPERUSER_DSN")
+    user_a = seeded_audit_tenants["a"]
+    corr_old = uuid.uuid4()
+    corr_new = uuid.uuid4()
+    corr_after = uuid.uuid4()
+    row_ids: list[int] = []
+
+    with _connect("NABDBOT_TEST_APP_DSN") as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                for corr in (corr_old, corr_new):
+                    cur.execute(
+                        "SELECT audit_id FROM public.record_audit_intent(%s, 'worker', 'web_fetch', 'tool')",
+                        (corr,),
+                    )
+                    row_ids.append(cur.fetchone()[0])
+                    cur.execute(
+                        "SELECT audit_id FROM public.record_audit_outcome(%s, 'success')",
+                        (corr,),
+                    )
+                    row_ids.append(cur.fetchone()[0])
+
+    try:
+        # Backdate rows 1 & 2 (> 180d) and re-chain hashes consistently via superuser
+        with psycopg.connect(su_dsn, autocommit=False) as su_conn:
+            with su_conn.transaction():
+                with su_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE public.audit_log
+                        SET created_at = now() - INTERVAL '185 days'
+                        WHERE id = ANY(%s)
+                        """,
+                        (row_ids[:2],),
+                    )
+                    hashes_first = _rechain_audit_rows(cur, row_ids, "0" * 64)
+                    hash_seq_2 = hashes_first[2]
+
+        # Purge rows > 180d as nabdbot_admin
+        with _connect("NABDBOT_TEST_ADMIN_DSN") as admin_conn:
+            with admin_conn.transaction():
+                with admin_conn.cursor() as cur:
+                    cur.execute("SELECT public.purge_audit_log(180, true)")
+                    assert cur.fetchone()[0] == 2
+
+        # Checkpoint was written and surviving rows 3 & 4 verify as 'ok'
+        with _connect("NABDBOT_TEST_APP_DSN") as app_conn:
+            with app_conn.transaction():
+                with app_conn.cursor() as cur:
+                    _set_local_user(cur, user_a["user_id"])
+                    cur.execute(
+                        """
+                        SELECT up_to_sequence, entry_hash
+                        FROM public.audit_checkpoints
+                        WHERE user_id = %s
+                        """,
+                        (user_a["user_id"],),
+                    )
+                    assert cur.fetchall() == [(2, hash_seq_2)]
+
+                    cur.execute(
+                        """
+                        SELECT sequence, is_valid, verification_status
+                        FROM public.audit_log_chain_verification
+                        ORDER BY sequence ASC
+                        """
+                    )
+                    assert cur.fetchall() == [
+                        (3, True, "ok"),
+                        (4, True, "ok"),
+                    ]
+
+        # Even if ALL visible rows are later purged, new entries continue from the checkpoint
+        with psycopg.connect(su_dsn, autocommit=False) as su_conn:
+            with su_conn.transaction():
+                with su_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE public.audit_log
+                        SET created_at = now() - INTERVAL '185 days'
+                        WHERE id = ANY(%s)
+                        """,
+                        (row_ids[2:],),
+                    )
+                    hashes_second = _rechain_audit_rows(cur, row_ids[2:], hash_seq_2)
+                    hash_seq_4 = hashes_second[4]
+
+        with _connect("NABDBOT_TEST_ADMIN_DSN") as admin_conn:
+            with admin_conn.transaction():
+                with admin_conn.cursor() as cur:
+                    cur.execute("SELECT public.purge_audit_log(180, true)")
+                    assert cur.fetchone()[0] == 2
+
+        with _connect("NABDBOT_TEST_APP_DSN") as app_conn:
+            with app_conn.transaction():
+                with app_conn.cursor() as cur:
+                    _set_local_user(cur, user_a["user_id"])
+                    cur.execute(
+                        "SELECT sequence, prev_hash FROM public.record_audit_intent(%s, 'user', 'post_purge', 'tool')",
+                        (corr_after,),
+                    )
+                    seq_5, prev_5 = cur.fetchone()
+                    assert seq_5 == 5
+                    assert prev_5 == hash_seq_4
+
+                    cur.execute(
+                        """
+                        SELECT sequence, is_valid, verification_status
+                        FROM public.audit_log_chain_verification
+                        ORDER BY sequence ASC
+                        """
+                    )
+                    assert cur.fetchall() == [(5, True, "ok")]
+    finally:
+        with psycopg.connect(su_dsn, autocommit=False) as su_conn:
+            with su_conn.transaction():
+                with su_conn.cursor() as cur:
+                    cur.execute("DELETE FROM public.audit_checkpoints WHERE chain_id = %s", (user_a["user_id"],))
+                    cur.execute("DELETE FROM public.audit_log WHERE user_id = %s", (user_a["user_id"],))
+
+
+def test_abuse_direct_user_delete_fails(
+    seeded_audit_tenants: dict[str, dict[str, Any]],
+) -> None:
+    """M1: Direct DELETE on public.users fails for app, worker, audit, and admin; only delete_user_account succeeds."""
+    user_a = seeded_audit_tenants["a"]
+
+    for env_var in (
+        "NABDBOT_TEST_APP_DSN",
+        "NABDBOT_TEST_WORKER_DSN",
+        "NABDBOT_TEST_AUDIT_DSN",
+        "NABDBOT_TEST_ADMIN_DSN",
+    ):
+        with _connect(env_var) as conn:
+            with pytest.raises(pg_errors.InsufficientPrivilege):
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        _set_local_user(cur, user_a["user_id"])
+                        cur.execute("DELETE FROM public.users WHERE id = %s", (user_a["user_id"],))
+
+    with _connect("NABDBOT_TEST_APP_DSN") as app_conn:
+        with app_conn.transaction():
+            with app_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute("SELECT status FROM public.delete_user_account()")
+                assert cur.fetchone() == ("deleted",)
+
+
+def test_abuse_anonymized_audit_no_pii(
+    seeded_audit_tenants: dict[str, dict[str, Any]],
+) -> None:
+    """M2: Account deletion scrubs user_id and PII metadata from retained audit rows while preserving chain verification."""
+    su_dsn = _get_dsn("NABDBOT_TEST_SUPERUSER_DSN")
+    user_a = seeded_audit_tenants["a"]
+    user_b = seeded_audit_tenants["b"]
+    email_a = f"pr5-{user_a['user_id']}@example.invalid"
+    email_b = f"pr5-{user_b['user_id']}@example.invalid"
+    corr_a = uuid.uuid4()
+    corr_b = uuid.uuid4()
+
+    pii_meta_a = {
+        "email": email_a,
+        "primary_email": email_a,
+        "display_name": "PR5 User A",
+        "ip": "198.51.100.42",
+        "user_agent": "NabdbotTest/1.0",
+        "nested": {
+            "phone": "+966500000001",
+            "provider_subject": "google-sub-secret-a",
+            "keep_flag": True,
+        },
+        "custom_note": f"Initiated by {email_a} ({user_a['user_id']})",
+        "step": 1,
+    }
+    pii_meta_b = {
+        "email": email_b,
+        "display_name": "PR5 User B",
+        "ip_address": "198.51.100.99",
+        "step": 2,
+    }
+
+    with _connect("NABDBOT_TEST_APP_DSN") as app_conn:
+        with app_conn.transaction():
+            with app_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute(
+                    """
+                    SELECT audit_id
+                    FROM public.record_audit_intent(
+                        %s, 'user', 'send_email', 'user', %s, %s, NULL, NULL, %s::jsonb, 'req-pii-a'
+                    )
+                    """,
+                    (corr_a, str(user_a["user_id"]), user_a["run_id"], json.dumps(pii_meta_a)),
+                )
+                cur.execute(
+                    """
+                    SELECT audit_id
+                    FROM public.record_audit_outcome(
+                        %s, 'success', 'outcome', 'worker', NULL, NULL, NULL, NULL, NULL, NULL, %s::jsonb, 'req-pii-a'
+                    )
+                    """,
+                    (corr_a, json.dumps({"recipient": "target@example.invalid", "http": 200})),
+                )
+
+                _set_local_user(cur, user_b["user_id"])
+                cur.execute(
+                    """
+                    SELECT audit_id
+                    FROM public.record_audit_intent(
+                        %s, 'user', 'login', 'session', NULL, %s, NULL, NULL, %s::jsonb, 'req-pii-b'
+                    )
+                    """,
+                    (corr_b, user_b["run_id"], json.dumps(pii_meta_b)),
+                )
+                cur.execute(
+                    "SELECT audit_id FROM public.record_audit_outcome(%s, 'success')",
+                    (corr_b,),
+                )
+
+        # Delete both accounts sequentially — neither user_id collisions nor PII may occur
+        for uid in (user_a["user_id"], user_b["user_id"]):
+            with app_conn.transaction():
+                with app_conn.cursor() as cur:
+                    _set_local_user(cur, uid)
+                    cur.execute("SELECT status FROM public.delete_user_account()")
+                    assert cur.fetchone() == ("deleted",)
+
+        # Deleted user's app context sees 0 rows
+        with app_conn.transaction():
+            with app_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute("SELECT COUNT(*) FROM public.audit_log")
+                assert cur.fetchone()[0] == 0
+
+    try:
+        with _connect("NABDBOT_TEST_AUDIT_DSN") as audit_conn:
+            with audit_conn.transaction():
+                with audit_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT correlation_id, user_id, chain_id, anonymized, anonymized_at,
+                               resource_id, metadata
+                        FROM public.audit_log
+                        WHERE correlation_id = ANY(%s)
+                        ORDER BY sequence ASC, id ASC
+                        """,
+                        ([corr_a, corr_b],),
+                    )
+                    rows = cur.fetchall()
+                    assert len(rows) == 4
+
+                    chains_by_corr: dict[uuid.UUID, set[uuid.UUID]] = {corr_a: set(), corr_b: set()}
+                    for corr, uid, chain_id, anon, anon_at, res_id, meta in rows:
+                        assert uid is None
+                        assert anon is True
+                        assert anon_at is not None
+                        assert chain_id is not None
+                        assert chain_id not in (user_a["user_id"], user_b["user_id"])
+                        chains_by_corr[corr].add(chain_id)
+                        assert res_id != str(user_a["user_id"])
+
+                        serialized = json.dumps(meta)
+                        for forbidden in (
+                            email_a,
+                            email_b,
+                            "PR5 User A",
+                            "PR5 User B",
+                            "198.51.100.42",
+                            "198.51.100.99",
+                            "+966500000001",
+                            "google-sub-secret-a",
+                            "target@example.invalid",
+                            str(user_a["user_id"]),
+                            str(user_b["user_id"]),
+                        ):
+                            assert forbidden not in serialized, f"PII leaked in metadata: {forbidden}"
+
+                        for pii_key in ("email", "primary_email", "display_name", "ip", "ip_address", "user_agent", "recipient"):
+                            assert pii_key not in meta
+
+                    # Distinct isolated chain_ids per deleted account
+                    assert len(chains_by_corr[corr_a]) == 1
+                    assert len(chains_by_corr[corr_b]) == 1
+                    assert chains_by_corr[corr_a] != chains_by_corr[corr_b]
+
+                    # Both anonymized chains remain cryptographically verifiable
+                    cur.execute(
+                        """
+                        SELECT correlation_id, sequence, is_valid, verification_status
+                        FROM public.audit_log_chain_verification
+                        WHERE correlation_id = ANY(%s)
+                        ORDER BY correlation_id, sequence ASC
+                        """,
+                        ([corr_a, corr_b],),
+                    )
+                    verified = cur.fetchall()
+                    assert len(verified) == 4
+                    assert all(is_valid is True and status == "ok" for _, _, is_valid, status in verified)
+    finally:
+        with psycopg.connect(su_dsn, autocommit=False) as su_conn:
+            with su_conn.transaction():
+                with su_conn.cursor() as cur:
+                    cur.execute(
+                        "DELETE FROM public.audit_log WHERE correlation_id = ANY(%s)",
+                        ([corr_a, corr_b],),
+                    )
+
+
+def test_abuse_outbox_resurrection_fails(
+    seeded_audit_tenants: dict[str, dict[str, Any]],
+) -> None:
+    """M3: Outbox state-machine trigger blocks delivered/failed items from returning to pending."""
+    user_a = seeded_audit_tenants["a"]
+
+    with _connect("NABDBOT_TEST_APP_DSN") as app_conn:
+        with app_conn.transaction():
+            with app_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute(
+                    """
+                    INSERT INTO public.outbox (user_id, run_id, topic, available_at)
+                    VALUES
+                        (%s, %s, 'job.deliver', now() - INTERVAL '1 second'),
+                        (%s, %s, 'job.fail', now() - INTERVAL '1 second')
+                    RETURNING id
+                    """,
+                    (user_a["user_id"], user_a["run_id"], user_a["user_id"], user_a["run_id"]),
+                )
+                id_deliv, id_fail = [r[0] for r in cur.fetchall()]
+
+    with _connect("NABDBOT_TEST_WORKER_DSN") as worker_conn:
+        with worker_conn.transaction():
+            with worker_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute(
+                    "SELECT id, lease_owner, lease_token FROM public.claim_outbox(10, 60, 'worker-res')"
+                )
+                claimed = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
+                assert set(claimed) == {id_deliv, id_fail}
+
+                assert cur.execute(
+                    "SELECT public.complete_outbox(%s, 'delivered', 0, %s, %s)",
+                    (id_deliv, *claimed[id_deliv]),
+                ).fetchone() == (True,)
+                assert cur.execute(
+                    "SELECT public.complete_outbox(%s, 'failed', 0, %s, %s)",
+                    (id_fail, *claimed[id_fail]),
+                ).fetchone() == (True,)
+
+        # Resurrection via direct UPDATE or complete_outbox must fail with CheckViolation
+        for target_id, target_status in (
+            (id_deliv, "pending"),
+            (id_deliv, "failed"),
+            (id_fail, "pending"),
+            (id_fail, "delivered"),
+        ):
+            with pytest.raises(pg_errors.CheckViolation):
+                with worker_conn.transaction():
+                    with worker_conn.cursor() as cur:
+                        _set_local_user(cur, user_a["user_id"])
+                        cur.execute(
+                            "UPDATE public.outbox SET status = %s WHERE id = %s",
+                            (target_status, target_id),
+                        )
+
+            with pytest.raises(pg_errors.CheckViolation):
+                with worker_conn.transaction():
+                    with worker_conn.cursor() as cur:
+                        _set_local_user(cur, user_a["user_id"])
+                        cur.execute(
+                            "SELECT public.complete_outbox(%s, %s, 0, 'worker-res', %s)",
+                            (target_id, target_status, claimed[target_id][1]),
+                        )
+
+        # App role direct UPDATE resurrection is also blocked by trigger
+        with _connect("NABDBOT_TEST_APP_DSN") as app_conn:
+            with pytest.raises(pg_errors.CheckViolation):
+                with app_conn.transaction():
+                    with app_conn.cursor() as cur:
+                        _set_local_user(cur, user_a["user_id"])
+                        cur.execute(
+                            "UPDATE public.outbox SET status = 'pending' WHERE id = %s",
+                            (id_deliv,),
+                        )
+
+
+def test_abuse_outbox_complete_without_claim_fails(
+    seeded_audit_tenants: dict[str, dict[str, Any]],
+) -> None:
+    """M3: complete_outbox rejects unclaimed items, wrong lease owner/token, and expired leases."""
+    su_dsn = _get_dsn("NABDBOT_TEST_SUPERUSER_DSN")
+    user_a = seeded_audit_tenants["a"]
+
+    with _connect("NABDBOT_TEST_APP_DSN") as app_conn:
+        with app_conn.transaction():
+            with app_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute(
+                    """
+                    INSERT INTO public.outbox (user_id, run_id, topic, available_at)
+                    VALUES (%s, %s, 'job.lease', now() - INTERVAL '1 second')
+                    RETURNING id
+                    """,
+                    (user_a["user_id"], user_a["run_id"]),
+                )
+                item_id = cur.fetchone()[0]
+
+    with _connect("NABDBOT_TEST_WORKER_DSN") as worker_conn:
+        # 1) Unclaimed item cannot be completed (with or without synthetic owner/token)
+        with worker_conn.transaction():
+            with worker_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute("SELECT public.complete_outbox(%s, 'delivered', 0)", (item_id,))
+                assert cur.fetchone() == (False,)
+
+                cur.execute(
+                    "SELECT public.complete_outbox(%s, 'delivered', 0, 'worker-fake', %s)",
+                    (item_id, uuid.uuid4()),
+                )
+                assert cur.fetchone() == (False,)
+
+        # 2) Claim item in Tx 1 as 'worker-alpha'
+        with worker_conn.transaction():
+            with worker_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute(
+                    "SELECT id, lease_owner, lease_token FROM public.claim_outbox(5, 60, 'worker-alpha')"
+                )
+                claimed_id, owner_alpha, token_alpha = cur.fetchone()
+                assert claimed_id == item_id
+                assert owner_alpha == "worker-alpha"
+                assert token_alpha is not None
+
+        # 3) In Tx 2, missing/wrong owner/wrong token all fail; exact match succeeds
+        with worker_conn.transaction():
+            with worker_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute("SELECT public.complete_outbox(%s, 'delivered', 0)", (item_id,))
+                assert cur.fetchone() == (False,)
+
+                cur.execute(
+                    "SELECT public.complete_outbox(%s, 'delivered', 0, 'worker-beta', %s)",
+                    (item_id, token_alpha),
+                )
+                assert cur.fetchone() == (False,)
+
+                cur.execute(
+                    "SELECT public.complete_outbox(%s, 'delivered', 0, 'worker-alpha', %s)",
+                    (item_id, uuid.uuid4()),
+                )
+                assert cur.fetchone() == (False,)
+
+                cur.execute(
+                    "SELECT public.complete_outbox(%s, 'delivered', 0, 'worker-alpha', %s)",
+                    (item_id, token_alpha),
+                )
+                assert cur.fetchone() == (True,)
+
+                cur.execute(
+                    "SELECT status, lease_owner, lease_token, lease_expires_at FROM public.outbox WHERE id = %s",
+                    (item_id,),
+                )
+                assert cur.fetchone() == ("delivered", None, None, None)
+
+        # 4) Expired lease cannot be completed with old token and can be reclaimed by new worker
+        with _connect("NABDBOT_TEST_APP_DSN") as app_conn:
+            with app_conn.transaction():
+                with app_conn.cursor() as cur:
+                    _set_local_user(cur, user_a["user_id"])
+                    cur.execute(
+                        """
+                        INSERT INTO public.outbox (user_id, run_id, topic, available_at)
+                        VALUES (%s, %s, 'job.expired_lease', now() - INTERVAL '1 second')
+                        RETURNING id
+                        """,
+                        (user_a["user_id"], user_a["run_id"]),
+                    )
+                    item2_id = cur.fetchone()[0]
+
+        with worker_conn.transaction():
+            with worker_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute(
+                    "SELECT id, lease_token FROM public.claim_outbox(5, 60, 'worker-alpha')"
+                )
+                claimed2_id, old_token = cur.fetchone()
+                assert claimed2_id == item2_id
+
+        with psycopg.connect(su_dsn, autocommit=False) as su_conn:
+            with su_conn.transaction():
+                with su_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE public.outbox
+                        SET available_at = now() - INTERVAL '5 seconds',
+                            lease_expires_at = now() - INTERVAL '5 seconds'
+                        WHERE id = %s
+                        """,
+                        (item2_id,),
+                    )
+
+        with worker_conn.transaction():
+            with worker_conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute(
+                    "SELECT public.complete_outbox(%s, 'delivered', 0, 'worker-alpha', %s)",
+                    (item2_id, old_token),
+                )
+                assert cur.fetchone() == (False,)
+
+                cur.execute(
+                    "SELECT id, lease_owner, lease_token FROM public.claim_outbox(5, 60, 'worker-beta')"
+                )
+                reclaimed_id, owner_beta, new_token = cur.fetchone()
+                assert reclaimed_id == item2_id
+                assert owner_beta == "worker-beta"
+                assert new_token != old_token
+
+                cur.execute(
+                    "SELECT public.complete_outbox(%s, 'delivered', 0, 'worker-beta', %s)",
+                    (item2_id, new_token),
+                )
+                assert cur.fetchone() == (True,)
 

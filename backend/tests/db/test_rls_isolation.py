@@ -571,44 +571,15 @@ def test_audit_log_immutability_and_idempotency_for_app_and_worker(
     env_var: str,
     seeded_tenants: dict[str, dict[str, uuid.UUID]],
 ) -> None:
-    """App/worker can append intent+outcome pairs to audit_log, never UPDATE/DELETE/TRUNCATE."""
+    """Direct INSERT/UPDATE/DELETE/TRUNCATE on audit_log are denied; app uses SECURITY DEFINER functions."""
     user_a = seeded_tenants["a"]
     idem_key = f"audit-pair-{uuid.uuid4()}"
     action_id = uuid.uuid4()
+    corr_id = uuid.uuid4()
 
     with _connect(env_var) as conn:
-        with conn.transaction():
-            with conn.cursor() as cur:
-                _set_local_user(cur, user_a["user_id"])
-                cur.execute(
-                    """
-                    INSERT INTO public.audit_log (
-                        user_id, actor_type, phase, action, resource_type,
-                        run_id, action_id, idempotency_key, outcome
-                    )
-                    VALUES (%s, 'worker', 'intent', 'web_fetch', 'tool', %s, %s, %s, 'pending')
-                    RETURNING id
-                    """,
-                    (user_a["user_id"], user_a["run_id"], action_id, idem_key),
-                )
-                intent_id = cur.fetchone()[0]
-
-                cur.execute(
-                    """
-                    INSERT INTO public.audit_log (
-                        user_id, actor_type, phase, action, resource_type,
-                        run_id, action_id, idempotency_key, outcome
-                    )
-                    VALUES (%s, 'worker', 'outcome', 'web_fetch', 'tool', %s, %s, %s, 'success')
-                    RETURNING id
-                    """,
-                    (user_a["user_id"], user_a["run_id"], action_id, idem_key),
-                )
-                outcome_id = cur.fetchone()[0]
-                assert outcome_id > intent_id
-
-        # Duplicate 'intent' for the same idempotency_key is rejected
-        with pytest.raises(pg_errors.UniqueViolation):
+        # Direct INSERT into public.audit_log is revoked from both app and worker (H1)
+        with pytest.raises(pg_errors.InsufficientPrivilege):
             with conn.transaction():
                 with conn.cursor() as cur:
                     _set_local_user(cur, user_a["user_id"])
@@ -622,6 +593,63 @@ def test_audit_log_immutability_and_idempotency_for_app_and_worker(
                         """,
                         (user_a["user_id"], user_a["run_id"], action_id, idem_key),
                     )
+
+        if env_var == "NABDBOT_TEST_APP_DSN":
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _set_local_user(cur, user_a["user_id"])
+                    cur.execute(
+                        """
+                        SELECT audit_id
+                        FROM public.record_audit_intent(
+                            %s, 'worker', 'web_fetch', 'tool', NULL, %s, %s, %s
+                        )
+                        """,
+                        (corr_id, user_a["run_id"], action_id, idem_key),
+                    )
+                    intent_id = cur.fetchone()[0]
+
+                    cur.execute(
+                        """
+                        SELECT audit_id
+                        FROM public.record_audit_outcome(
+                            %s, 'success', 'outcome', 'worker', 'web_fetch', 'tool', NULL, %s, %s, %s
+                        )
+                        """,
+                        (corr_id, user_a["run_id"], action_id, idem_key),
+                    )
+                    outcome_id = cur.fetchone()[0]
+                    assert outcome_id > intent_id
+
+            # Duplicate 'intent' for the same idempotency_key is rejected
+            with pytest.raises(pg_errors.UniqueViolation):
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        _set_local_user(cur, user_a["user_id"])
+                        cur.execute(
+                            """
+                            SELECT audit_id
+                            FROM public.record_audit_intent(
+                                %s, 'worker', 'web_fetch', 'tool', NULL, %s, %s, %s
+                            )
+                            """,
+                            (uuid.uuid4(), user_a["run_id"], action_id, idem_key),
+                        )
+        else:
+            # Worker cannot invoke app-only record_audit_intent either
+            with pytest.raises(pg_errors.InsufficientPrivilege):
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        _set_local_user(cur, user_a["user_id"])
+                        cur.execute(
+                            "SELECT * FROM public.record_audit_intent(%s, 'worker', 'web_fetch', 'tool')",
+                            (corr_id,),
+                        )
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    _set_local_user(cur, user_a["user_id"])
+                    cur.execute("SELECT id FROM public.audit_log LIMIT 1")
+                    intent_id = cur.fetchone()[0]
 
         # UPDATE, DELETE, TRUNCATE must be denied by SQL privileges
         for stmt in (
@@ -644,44 +672,49 @@ def test_audit_log_immutability_and_idempotency_for_app_and_worker(
 def test_nabdbot_audit_role_can_only_insert_and_read_audit_log(
     seeded_tenants: dict[str, dict[str, uuid.UUID]],
 ) -> None:
-    """nabdbot_audit can insert and read audit_log, cannot mutate it, and cannot touch other tables."""
+    """nabdbot_audit is read-only across audit_log (direct INSERT/UPDATE/DELETE denied) and cannot touch other tables."""
     user_a = seeded_tenants["a"]
+    user_b = seeded_tenants["b"]
     alert_idem = f"alert-{uuid.uuid4()}"
 
     with _connect("NABDBOT_TEST_AUDIT_DSN") as conn:
+        # Direct INSERT into public.audit_log is revoked from nabdbot_audit (H1)
+        with pytest.raises(pg_errors.InsufficientPrivilege):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO public.audit_log (
+                            user_id, actor_type, phase, action, resource_type,
+                            idempotency_key, outcome
+                        )
+                        VALUES (NULL, 'system', 'alert', 'security_alert', 'system', %s, 'unresolved')
+                        """,
+                        (alert_idem,),
+                    )
+
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    INSERT INTO public.audit_log (
-                        user_id, actor_type, phase, action, resource_type,
-                        idempotency_key, outcome
-                    )
-                    VALUES (NULL, 'system', 'alert', 'security_alert', 'system', %s, 'unresolved')
-                    RETURNING id
-                    """,
-                    (alert_idem,),
+                    "SELECT id FROM public.audit_log WHERE user_id IN (%s, %s) ORDER BY id ASC",
+                    (user_a["user_id"], user_b["user_id"]),
                 )
-                alert_id = cur.fetchone()[0]
-
-                cur.execute(
-                    "SELECT COUNT(*) FROM public.audit_log WHERE user_id = %s OR id = %s",
-                    (user_a["user_id"], alert_id),
-                )
-                assert cur.fetchone()[0] >= 2
+                audit_ids = [row[0] for row in cur.fetchall()]
+                assert len(audit_ids) >= 2
+                sample_id = audit_ids[0]
 
         with pytest.raises(pg_errors.InsufficientPrivilege):
             with conn.transaction():
                 with conn.cursor() as cur:
                     cur.execute(
                         "UPDATE public.audit_log SET outcome = 'success' WHERE id = %s",
-                        (alert_id,),
+                        (sample_id,),
                     )
 
         with pytest.raises(pg_errors.InsufficientPrivilege):
             with conn.transaction():
                 with conn.cursor() as cur:
-                    cur.execute("DELETE FROM public.audit_log WHERE id = %s", (alert_id,))
+                    cur.execute("DELETE FROM public.audit_log WHERE id = %s", (sample_id,))
 
         for forbidden_table in ("users", "conversations", "memories", "tools", "approvals"):
             with pytest.raises(pg_errors.InsufficientPrivilege):
