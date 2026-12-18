@@ -1,6 +1,6 @@
 # `backend/` — الخادم الخلفي (`Python FastAPI Modular Monolith`)
 
-**الحالة:** المرحلة 0/1 التحضيرية — وحدات قاعدة البيانات (`PR-1`..`PR-3`) ووحدة حماية الخروج من SSRF (`PR-4` / `SEC-03`) منفّذة ومختبرة؛ خادم FastAPI الكامل قيد البناء في المراحل اللاحقة.  
+**الحالة:** المرحلة 0/1 التحضيرية — هجرات قاعدة البيانات وأدوار العزل (`backend/db/migrations/`؛ `PR-1`..`PR-3` و`PR-5`) ووحدة حماية الخروج من SSRF (`app/egress/`؛ `PR-4` / `SEC-03`) منفّذة ومختبرة؛ بينما تطبيق FastAPI (`app/main.py`, `app/core/`, `app/modules/*`) مخطط للمراحل اللاحقة ولم يُنفّذ بعد.  
 **المرجع:** [`docs/PRD-v1.3.md`](../docs/PRD-v1.3.md) (الأقسام `3`, `6`, `7`, `8`, `9`, `11`) و[`config/timings.json`](../config/timings.json)
 
 ---
@@ -15,13 +15,18 @@
 - امتلاك **`Model Gateway`** للحصص الذرية (`usage_quotas`) وسياسة المجاني أولاً (`allow_paid_fallback = false`)، ودمج أي AI Gateway خارجي كـ `Adapter` فقط.
 - إدارة سجل التدقيق ثنائي الطور (`intent`/`outcome`) بمبدأ `Fail-Closed`، وتقديم بيان `Security Floor` مع فرض `min_version_code` على `X-App-Version-Code` (`426`)، وتنفيذ `DELETE /v1/account` مع استثناءات الاحتفاظ و`deleted_accounts_tombstone`.
 
-## 2. الحدود المعمارية المخططة (`Module Boundaries`)
-- `app/main.py` — التهيئة، Middleware، فحص `timings.json` عند الإقلاع.
-- `app/core/` — الإعدادات الصارمة، تجمع الاتصالات، معاملات `SET LOCAL`، وحدود API (`SEC-14`).
+## 2. الحدود المعمارية: المنفّذ مقابل المخطط (`Implemented vs Planned Boundaries`)
+
+### المنفّذ حالياً (`Implemented`)
 - `app/egress/` — سياسة حماية الخروج ومكافحة SSRF (`PR-4` / `SEC-03`) بالمكتبة القياسية فقط (`Pure Python stdlib`):
   - [`app/egress/policy.py`](app/egress/policy.py) و[`app/egress/__init__.py`](app/egress/__init__.py): التحقق الصارم من الروابط (`http/https`، منفذا `80/443`، رفض بيانات الاعتماد، رفض `localhost` ونهايات Metadata السحابية `169.254.169.254` و`fd00:ec2::254` و`metadata.google.internal`، معالجة `IDN/punycode` الصريحة وكشف التمويه، حظر IPv4-mapped/compatible IPv6 وتمثيلات IP العشرية/الثمانية/الست عشرية)، فحص كل عناوين `A/AAAA` القابلة للحقن مع توثيق تثبيت السوكيت (`Socket Pinning`) ضد `DNS Rebinding`، فحص سلسلة التوجيهات (حد `3` قفزات ومنع خفض `https -> http`)، وفحص حدود الاستجابة (`15s`، `2MB` بعد فك الضغط، نسبة `10:1`، وأنواع MIME المسموحة `text/html`, `text/plain`, `application/json`, `application/xhtml+xml`) بدون أي جلب شبكي فعلي.
-- `app/modules/{auth,chat,agent,policy,approvals,memory,gateway,audit,account,security_floor}/` — وحدات نطاقية معزولة تتواصل عبر واجهات خدمة داخلية فقط.
-- `app/migrations/` — هجرات Alembic التي تديرها هوية `db_owner` (منفصلة عن وقت تشغيل `app_user`).
+- [`backend/db/migrations/`](db/migrations/) — هجرات PostgreSQL الفعلية (`0001_roles.sql` .. `0008_outbox_hardening.sql`) التي تديرها هوية `nabdbot_owner` (`db_owner` تصوراً) منفصلة عن وقت تشغيل `nabdbot_app` (`app_user`)، مع [`db/queries/auth_rotation.sql`](db/queries/auth_rotation.sql) ودليل [`db/README.md`](db/README.md).
+- [`tests/`](tests/) — اختبارات وحدة حماية الخروج القياسية ([`tests/test_egress_policy.py`](tests/test_egress_policy.py)) واختبارات عزل PostgreSQL و`FORCE RLS` ([`tests/db/`](tests/db/)).
+
+### المخطط للمراحل اللاحقة (`Planned`)
+- `app/main.py` *(مخطط)* — التهيئة، Middleware، فحص `timings.json` عند الإقلاع.
+- `app/core/` *(مخطط)* — الإعدادات الصارمة، تجمع الاتصالات، معاملات `SET LOCAL`، وحدود API (`SEC-14`).
+- `app/modules/{auth,chat,agent,policy,approvals,memory,gateway,audit,account,security_floor}/` *(مخطط)* — وحدات نطاقية معزولة تتواصل عبر واجهات خدمة داخلية فقط.
 
 ## 2.1 الاختبارات المحلية وبوابات التحقق
 - **اختبارات وحدة حماية الخروج (`PR-4` / `Pure Stdlib`, بدون `pip`):**

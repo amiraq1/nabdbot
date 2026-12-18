@@ -24,13 +24,13 @@
 
 - [`docs/PRD-v1.3.md`](docs/PRD-v1.3.md) — وثيقة متطلبات المنتج والخطة الهندسية الشاملة (`Candidate v1.3`)
 - [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md) — حدود الثقة والمكونات والتهديدات وضوابط `SEC-01..14`
-- [`docs/adr/`](docs/adr/) — سجلات القرارات المعمارية (`ADR-001` .. `ADR-008`)
+- [`docs/adr/`](docs/adr/) — سجلات القرارات المعمارية (`ADR-001` .. `ADR-009`)
 - [`config/timings.json`](config/timings.json) و [`config/timings.schema.json`](config/timings.schema.json) — عقد التوقيتات والحدود الصارم
 - [`android/README.md`](android/README.md) — مسؤوليات وحدود وممنوعات عميل أندرويد
 - [`backend/README.md`](backend/README.md) — مسؤوليات وحدود وممنوعات الخادم الخلفي
 - [`worker/README.md`](worker/README.md) — مسؤوليات وحدود وممنوعات المعالج غير المتزامن
 - [`infra/README.md`](infra/README.md) — مسؤوليات وحدود وممنوعات البنية التحتية والشبكة وPostgreSQL
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — بوابات CI الأمنية والتأسيسية (`Gitleaks`, `Semgrep`, `Trivy fs`, فحص `timings.json`)
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — بوابات CI الأمنية والتأسيسية الست (`timings-contract`, `gitleaks`, `semgrep`, `trivy-fs`, `db-rls-security`, `python-unit-tests`: فحص `timings.json`، `Gitleaks`، `Semgrep`، `Trivy fs`، اختبارات `PostgreSQL / FORCE RLS`، واختبارات Python القياسية الصارمة)
 
 ---
 

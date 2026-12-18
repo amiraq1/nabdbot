@@ -10,11 +10,11 @@
 | المكون | المسار | الدور الأمني والتشغيلي |
 | :--- | :--- | :--- |
 | **عميل أندرويد** | `android/` | واجهة Compose أصلية (RTL/LTR)، إطلاق Google OIDC + PKCE في متصفح النظام، تخزين الجلسة في Keystore، بث SSE عبر `X-SSE-Ticket`، والتحقق من بيان `Ed25519 Security Floor`. |
-| **البوابة العكسية** | `infra/proxy/` | Caddy/Nginx عند حافة الخادم: إنهاء TLS 1.2+/1.3، حدود المعدل، سقف جسم الطلب (`64KB`)، وتنقيح الترويسات والتذاكر من السجلات. |
+| **البوابة العكسية** | `infra/proxy/` *(مخطط / Planned)* | Caddy/Nginx عند حافة الخادم: إنهاء TLS 1.2+/1.3، حدود المعدل، سقف جسم الطلب (`64KB`)، وتنقيح الترويسات والتذاكر من السجلات. |
 | **الخادم الخلفي** | `backend/` | FastAPI Modular Monolith: المصادقة (`OIDC` + تدوير ذري)، المحادثات، تذاكر SSE وحدودها، `Policy Engine`، الموافقات، الذاكرة، `Model Gateway`، التدقيق، حذف الحساب، وفحص `Security Floor`. |
 | **المعالج غير المتزامن** | `worker/` | استهلاك `Queue`/`Outbox`، تشغيل Orchestrator (سقف `600s`)، تنفيذ الأدوات، التحقق الذري `SELECT FOR UPDATE` للموافقات، وتشغيل `Playwright Sandbox` (P1). |
-| **وكيل الخروج المعزول** | `infra/egress/` | المنفذ الوحيد للويب (`web_fetch` / `browser_read`): DNS معزول، حظر IP الخاصة/IPv4-mapped IPv6/IDN، فحص Redirects وTLS/SNI، وفحص MIME وحد `2MB` بعد فك الضغط. |
-| **قاعدة البيانات** | `infra/postgres/` | PostgreSQL بأدوار منفصلة (`db_owner`, `app_user`, `admin_role`, `audit_reader`, `audit_admin`) مع `FORCE ROW LEVEL SECURITY` و`SET LOCAL app.current_user_id`. |
+| **وكيل الخروج المعزول** | `infra/egress/` *(مخطط / Planned)* | المنفذ الوحيد للويب (`web_fetch` / `browser_read`): DNS معزول، حظر IP الخاصة/IPv4-mapped IPv6/IDN، فحص Redirects وTLS/SNI، وفحص MIME وحد `2MB` بعد فك الضغط. |
+| **قاعدة البيانات** | `infra/postgres/` *(مخطط / Planned؛ الهجرات الأولية الحالية في `backend/db/migrations/`)* | PostgreSQL بأدوار منفصلة (`db_owner`, `app_user`, `admin_role`, `audit_reader`, `audit_admin`) مع `FORCE ROW LEVEL SECURITY` و`SET LOCAL app.current_user_id`. |
 | **خدمات خارجية** | — | Google OIDC / JWKS، مزودو النماذج المجانية (عبر `Model Gateway` + `Adapter`)، شبكة الويب العامة (غير موثوقة)، ووجهة نسخ `audit_log` المستقلة (Append/WORM). |
 
 ---
