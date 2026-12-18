@@ -175,6 +175,53 @@ def test_privilege_matrix_on_approvals_for_real_login_roles() -> None:
                 assert cur.fetchone() == (False, False)
 
 
+def test_worker_has_no_additional_administrative_privileges() -> None:
+    """The worker login role has no admin attributes, owns nothing, and cannot write registry tables."""
+    with _connect("NABDBOT_TEST_WORKER_DSN") as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls, rolreplication
+                FROM pg_roles WHERE rolname = current_user
+                """
+            )
+            assert cur.fetchone() == (False, False, False, False, False)
+
+            # Owns no relation or function in the public schema.
+            cur.execute(
+                """
+                SELECT count(*) FROM pg_class
+                WHERE relnamespace = 'public'::regnamespace AND pg_get_userbyid(relowner) = current_user
+                """
+            )
+            assert cur.fetchone()[0] == 0
+            cur.execute(
+                """
+                SELECT count(*) FROM pg_proc
+                WHERE pronamespace = 'public'::regnamespace AND pg_get_userbyid(proowner) = current_user
+                """
+            )
+            assert cur.fetchone()[0] == 0
+
+            # No write access to the tool and provider registries.
+            for table in ("tools", "model_providers", "model_gateway_config"):
+                for priv in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+                    cur.execute(
+                        "SELECT has_table_privilege(current_user, %s, %s)", (f"public.{table}", priv)
+                    )
+                    assert cur.fetchone()[0] is False, f"worker has {priv} on {table}"
+
+    with _connect("NABDBOT_TEST_WORKER_DSN") as conn:
+        for sql in (
+            "UPDATE public.tools SET allowed_modes = ARRAY['execute']::TEXT[]",
+            "INSERT INTO public.tools (name, min_scope) VALUES ('worker_made_tool', 'P0')",
+            "DELETE FROM public.tools",
+        ):
+            with pytest.raises(pg_errors.InsufficientPrivilege):
+                with conn.transaction():
+                    conn.execute(sql)
+
+
 # ---------------------------------------------------------------------------
 # 2, 3, 10: function privileges
 # ---------------------------------------------------------------------------
@@ -425,6 +472,68 @@ def test_tool_disabled_or_schema_changed_after_approval_blocks_consumption(
         assert _status(user_a, ap["id"])[0] == "approved"
         with worker.transaction():
             assert _consume(worker, user_a, ap)[2] == "consumed"
+
+
+def test_tool_mode_policy_is_revalidated_at_consumption(
+    seeded_gateway_tenants: dict[str, dict[str, Any]],
+) -> None:
+    """A tool that stops being authorized for execute mode cannot be consumed, even though its
+    schema_version is unchanged; restoring the policy makes the same card consumable again."""
+    user_a = seeded_gateway_tenants["a"]
+    ap = _tenant_approval(user_a)
+
+    with _connect("NABDBOT_TEST_ADMIN_DSN") as admin, _connect("NABDBOT_TEST_WORKER_DSN") as worker:
+        # Autocommit: every registry change must be committed and visible to the worker
+        # connection immediately (an implicit open transaction would turn the explicit
+        # transaction blocks below into savepoints and hide the change).
+        admin.autocommit = True
+        with admin.cursor() as cur:
+            cur.execute(
+                "SELECT allowed_modes, schema_version, is_enabled FROM public.tools WHERE name = 'web_fetch'"
+            )
+            original_modes, original_version, original_enabled = cur.fetchone()
+        assert "execute" in original_modes
+
+        # 1-2. valid approval, approved through decide_approval by the app role
+        _approve(user_a, ap)
+        assert _status(user_a, ap["id"])[0] == "approved"
+
+        try:
+            # 3. the tool registry no longer allows execute mode; schema_version is unchanged
+            with admin.transaction():
+                admin.execute(
+                    "UPDATE public.tools SET allowed_modes = ARRAY['discussion']::TEXT[] WHERE name = 'web_fetch'"
+                )
+            with admin.cursor() as cur:
+                cur.execute("SELECT schema_version, is_enabled FROM public.tools WHERE name = 'web_fetch'")
+                assert cur.fetchone() == (original_version, original_enabled)
+
+            # 4-6. the real worker login role is refused
+            with worker.transaction():
+                assert _consume(worker, user_a, ap) == ("approved", None, "tool_not_permitted")
+
+            # 7. the approval is untouched
+            status, _, consumed_at = _status(user_a, ap["id"])
+            assert (status, consumed_at) == ("approved", None)
+        finally:
+            # 8. restore the original tool configuration
+            with admin.transaction():
+                admin.execute(
+                    "UPDATE public.tools SET allowed_modes = %s::TEXT[] WHERE name = 'web_fetch'",
+                    (original_modes,),
+                )
+
+        with admin.cursor() as cur:
+            cur.execute("SELECT allowed_modes FROM public.tools WHERE name = 'web_fetch'")
+            assert cur.fetchone()[0] == original_modes
+
+        # 9. still inside its TTL, the same approval is consumable once the policy is restored
+        with worker.transaction():
+            status, consumed_at, outcome = _consume(worker, user_a, ap)
+        assert (status, outcome) == ("consumed", "consumed")
+        assert consumed_at is not None
+        with worker.transaction():
+            assert _consume(worker, user_a, ap)[2] == "already_consumed"
 
 
 def test_cancelled_run_blocks_consumption(

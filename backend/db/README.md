@@ -93,8 +93,8 @@ Runtime roles hold only `SELECT` on `public.approvals` (still under `FORCE ROW L
 |---|---|---|
 | `request_approval(...)` | `nabdbot_worker` | Creates a PENDING card with a 300 s TTL after validating run ownership/mode and the tool registry entry |
 | `decide_approval(id, decision, action_hash)` | `nabdbot_app` | Approve/reject a pending, unexpired card whose hash matches |
-| `consume_approval(id, hash, run, step, tool, schema_version, connector, destination, payload, idempotency_key)` | `nabdbot_worker` | Exactly-once execution authorization; every binding is compared with the stored immutable values |
-| `expire_approvals()` | `nabdbot_worker` | TTL sweeper for pending/approved rows |
+| `consume_approval(id, hash, run, step, tool, schema_version, connector, destination, payload, idempotency_key)` | `nabdbot_worker` | Exactly-once execution authorization for an `approved`, unexpired card; every binding is compared with the stored immutable values, and tool policy is revalidated at consumption time (tool enabled, `'execute' = ANY(allowed_modes)`, schema version unchanged, run still live) |
+| `expire_approvals()` | `nabdbot_worker` | Moves only `pending`/`approved` cards whose `expires_at` has already passed to `expired` |
 
 | Role | approvals table | request | decide | consume/expire |
 |---|---|---|---|---|
@@ -102,6 +102,22 @@ Runtime roles hold only `SELECT` on `public.approvals` (still under `FORCE ROW L
 | `nabdbot_worker` | SELECT | yes | no | yes |
 | `nabdbot_audit`, `nabdbot_admin` | none | no | no | no |
 | `nabdbot_owner` (migration/definer owner) | owner | n/a | n/a | n/a |
+
+### Worker permissions (explicitly approved scope)
+
+`nabdbot_worker` MAY:
+- `request_approval`: create **pending** approval cards only (never any other status).
+- `consume_approval`: consume **approved, unexpired** cards only, exactly once.
+- `expire_approvals`: expire cards whose expiration time has already passed.
+- `SELECT` its own user's approvals (RLS).
+
+`nabdbot_worker` MUST NOT, and the database enforces that it cannot:
+- execute `decide_approval` (no approving or rejecting, so no self-approval);
+- `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` `public.approvals` directly;
+- resurrect a terminal approval or perform any transition outside the state machine above;
+- hold any additional administrative privilege (no ownership, `SUPERUSER`, `BYPASSRLS`, or access to `tools` writes).
+
+All of this sits behind the existing `FORCE ROW LEVEL SECURITY` and `SECURITY DEFINER` restrictions. These are verified with real login roles in `backend/tests/db/test_approval_state_machine.py`.
 
 Outcome codes returned by `consume_approval`: `consumed`, `already_consumed`, `not_found`, `not_approved`, `rejected`, `expired`, `action_hash_mismatch`, `binding_mismatch`, `tool_not_permitted`, `run_not_eligible`. A rejected request never changes the card, except lazy expiry.
 

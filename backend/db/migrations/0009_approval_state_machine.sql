@@ -501,12 +501,15 @@ BEGIN
         RETURN;
     END IF;
 
-    -- The tool must still be enabled at the approved schema version, and the run
-    -- must still be live and owned by this user.
+    -- Policy is revalidated at consumption time: the tool must still be enabled, still
+    -- authorized for execute mode, and still at the approved schema version (the schema
+    -- version alone does not represent the current authorization policy). The run must
+    -- also still be live and owned by this user.
     PERFORM 1
     FROM public.tools AS t
     WHERE t.name = v_row.tool_name
       AND t.is_enabled
+      AND 'execute' = ANY (t.allowed_modes)
       AND t.schema_version = v_row.tool_schema_version;
     IF NOT FOUND THEN
         RETURN QUERY SELECT v_row.id, v_row.status, NULL::TIMESTAMPTZ, NULL::TEXT,
