@@ -130,7 +130,7 @@ fun ChatScreen(
                     mode = mode.name.lowercase()
                 )
             } else {
-                conversationResult
+                Result.failure(conversationResult.exceptionOrNull() ?: Exception("conversation failed"))
             }
 
             isSending = false
