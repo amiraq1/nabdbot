@@ -93,7 +93,7 @@ Runtime roles hold only `SELECT` on `public.approvals` (still under `FORCE ROW L
 |---|---|---|
 | `request_approval(...)` | `nabdbot_worker` | Creates a PENDING card with a 300 s TTL after validating run ownership/mode and the tool registry entry |
 | `decide_approval(id, decision, action_hash)` | `nabdbot_app` | Approve/reject a pending, unexpired card whose hash matches |
-| `consume_approval(id, hash, run, step, tool, schema_version, connector, destination, payload, idempotency_key)` | `nabdbot_worker` | Exactly-once execution authorization for an `approved`, unexpired card; every binding is compared with the stored immutable values, and tool policy is revalidated at consumption time (tool enabled, `'execute' = ANY(allowed_modes)`, schema version unchanged, run still live) |
+| `consume_approval(id, hash, run, step, tool, schema_version, connector, destination, payload, idempotency_key)` | `nabdbot_worker` | Exactly-once execution authorization for an `approved`, unexpired card; every binding is compared with the stored immutable values, and tool policy is revalidated at consumption time (tool enabled, still `requires_approval`, `'execute' = ANY(allowed_modes)`, schema version unchanged, run still live) |
 | `expire_approvals()` | `nabdbot_worker` | Moves only `pending`/`approved` cards whose `expires_at` has already passed to `expired` |
 
 | Role | approvals table | request | decide | consume/expire |

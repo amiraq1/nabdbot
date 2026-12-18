@@ -536,6 +536,84 @@ def test_tool_mode_policy_is_revalidated_at_consumption(
             assert _consume(worker, user_a, ap)[2] == "already_consumed"
 
 
+def test_requires_approval_policy_is_revalidated_at_consumption(
+    seeded_gateway_tenants: dict[str, dict[str, Any]],
+) -> None:
+    """A tool that stops requiring approval cannot be consumed on an old approval, even though it is
+    still enabled, still allowed in execute mode and at the same schema_version; restoring the policy
+    makes the same card consumable exactly once."""
+    user_a = seeded_gateway_tenants["a"]
+    ap = _tenant_approval(user_a)
+
+    with _connect("NABDBOT_TEST_ADMIN_DSN") as admin, _connect("NABDBOT_TEST_WORKER_DSN") as worker:
+        # Autocommit: each registry change is committed and visible to the separate worker
+        # connection immediately; no implicit open transaction can hide it.
+        admin.autocommit = True
+        with admin.cursor() as cur:
+            cur.execute(
+                """
+                SELECT requires_approval, is_enabled, allowed_modes, schema_version
+                FROM public.tools WHERE name = 'web_fetch'
+                """
+            )
+            original = cur.fetchone()
+        original_requires, original_enabled, original_modes, original_version = original
+        assert original_requires is True and "execute" in original_modes
+
+        # 1-2. valid pending approval, approved through the legitimate application role
+        assert _status(user_a, ap["id"])[0] == "pending"
+        _approve(user_a, ap)
+        assert _status(user_a, ap["id"])[0] == "approved"
+
+        try:
+            # 3-4. only requires_approval changes
+            admin.execute("UPDATE public.tools SET requires_approval = false WHERE name = 'web_fetch'")
+            with admin.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT requires_approval, is_enabled, allowed_modes, schema_version
+                    FROM public.tools WHERE name = 'web_fetch'
+                    """
+                )
+                changed = cur.fetchone()
+            assert changed == (False, original_enabled, original_modes, original_version)
+
+            # 5-6. the real worker login role is refused
+            with worker.transaction():
+                assert _consume(worker, user_a, ap) == ("approved", None, "tool_not_permitted")
+
+            # 7. the approval is untouched
+            status, _, consumed_at = _status(user_a, ap["id"])
+            assert (status, consumed_at) == ("approved", None)
+        finally:
+            # 8. restore requires_approval
+            admin.execute(
+                "UPDATE public.tools SET requires_approval = %s WHERE name = 'web_fetch'",
+                (original_requires,),
+            )
+
+        with admin.cursor() as cur:
+            cur.execute(
+                """
+                SELECT requires_approval, is_enabled, allowed_modes, schema_version
+                FROM public.tools WHERE name = 'web_fetch'
+                """
+            )
+            assert cur.fetchone() == original
+
+        # 9. the same approval is consumable exactly once after the policy is restored
+        with worker.transaction():
+            status, consumed_at, outcome = _consume(worker, user_a, ap)
+        assert (status, outcome) == ("consumed", "consumed")
+        assert consumed_at is not None
+
+        # 10. replay is rejected
+        with worker.transaction():
+            status, replay_consumed_at, outcome = _consume(worker, user_a, ap)
+        assert (status, outcome) == ("consumed", "already_consumed")
+        assert replay_consumed_at == consumed_at
+
+
 def test_cancelled_run_blocks_consumption(
     seeded_gateway_tenants: dict[str, dict[str, Any]],
 ) -> None:
