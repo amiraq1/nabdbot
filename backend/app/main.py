@@ -24,7 +24,13 @@ from app.core.auth import AuthContext, authenticate_request, require_auth
 from app.core.config import Settings
 from app.core.errors import APIError, error_response
 from app.core.timings import TimingsConfig, load_timings
-from app.modules.gateway import GatewayError, ModelGateway, ModelGatewayProtocol
+from app.modules.gateway import (
+    GatewayError,
+    GatewayResult,
+    GatewayStreamDelta,
+    ModelGateway,
+    ModelGatewayProtocol,
+)
 from app.modules.policy import DEFAULT_POLICY_ENGINE, PolicyEngine, PolicyViolationError
 from app.modules.store import InMemoryStore, SSETicketError
 
@@ -34,6 +40,7 @@ _FORBIDDEN_TICKET_QUERY_KEYS = frozenset(
 )
 _PROVIDER_KEY_HEADER = "x-provider-key"
 _MAX_PROVIDER_KEY_LENGTH = 512
+_SSE_POLL_INTERVAL_SECONDS = 0.05
 
 
 def _extract_provider_key(request: Request) -> str | None:
@@ -73,6 +80,7 @@ class CreateMessageRequest(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
     mode: str | None = None
     tools: list[str] | None = None
+    stream: bool = False
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -126,6 +134,131 @@ def _format_sse(event_id: int | None, event_type: str, data: dict[str, Any]) -> 
     lines.append(f"event: {event_type}")
     lines.append(f"data: {json.dumps(data, separators=(',', ':'))}")
     return "\n".join(lines) + "\n\n"
+
+
+def _sanitize_provider_secret(message: str, provider_key: str | None) -> str:
+    if provider_key:
+        return message.replace(provider_key, "[redacted]")
+    return message
+
+
+async def _generate_stream_reply(
+    *,
+    store: InMemoryStore,
+    gateway: ModelGatewayProtocol,
+    user_id: str,
+    conversation_id: str,
+    run_id: str,
+    mode: str,
+    gateway_messages: list[dict[str, str]],
+    request_id: str | None,
+    provider_key: str | None,
+) -> None:
+    try:
+        result: GatewayResult | None = None
+        stream_method = getattr(gateway, "stream_chat_reply", None)
+        if stream_method is None:
+            result = await gateway.generate_chat_reply(
+                messages=gateway_messages,
+                mode=mode,
+                request_id=request_id,
+                provider_key=provider_key,
+            )
+            if result.content:
+                store.append_run_event(
+                    user_id=user_id,
+                    run_id=run_id,
+                    event_type="message.delta",
+                    payload={"text": result.content},
+                )
+        else:
+            async for item in stream_method(
+                messages=gateway_messages,
+                mode=mode,
+                request_id=request_id,
+                provider_key=provider_key,
+            ):
+                if isinstance(item, GatewayStreamDelta):
+                    if item.text:
+                        store.append_run_event(
+                            user_id=user_id,
+                            run_id=run_id,
+                            event_type="message.delta",
+                            payload={"text": item.text},
+                        )
+                elif isinstance(item, GatewayResult):
+                    result = item
+
+        if result is None:
+            raise GatewayError(
+                "GATEWAY_INVALID_RESPONSE",
+                "Upstream stream ended without a completion result.",
+                status_code=502,
+                retryable=False,
+            )
+
+        store.add_message(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            role="assistant",
+            mode=mode,
+            content=result.content,
+            run_id=run_id,
+            provider=result.provider,
+            model=result.model,
+        )
+        store.update_run(
+            user_id=user_id,
+            run_id=run_id,
+            status="completed",
+            provider=result.provider,
+            model=result.model,
+            finished=True,
+        )
+        store.append_run_event(
+            user_id=user_id,
+            run_id=run_id,
+            event_type="run.completed",
+            payload={
+                "run_id": run_id,
+                "status": "completed",
+                "provider": result.provider,
+                "model": result.model,
+            },
+        )
+    except GatewayError as exc:
+        message = _sanitize_provider_secret(exc.message, provider_key)
+        store.update_run(
+            user_id=user_id,
+            run_id=run_id,
+            status="failed",
+            error_code=exc.code,
+            finished=True,
+        )
+        store.append_run_event(
+            user_id=user_id,
+            run_id=run_id,
+            event_type="run.failed",
+            payload={"run_id": run_id, "code": exc.code, "message": message},
+        )
+    except Exception:
+        store.update_run(
+            user_id=user_id,
+            run_id=run_id,
+            status="failed",
+            error_code="GATEWAY_INTERNAL_ERROR",
+            finished=True,
+        )
+        store.append_run_event(
+            user_id=user_id,
+            run_id=run_id,
+            event_type="run.failed",
+            payload={
+                "run_id": run_id,
+                "code": "GATEWAY_INTERNAL_ERROR",
+                "message": "Streaming reply generation failed.",
+            },
+        )
 
 
 class _BodyTooLargeError(Exception):
@@ -242,7 +375,14 @@ def create_app(
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         # Re-validate timings contract on ASGI lifespan startup as well.
         app_instance.state.timings = load_timings(effective_timings_path)
-        yield
+        try:
+            yield
+        finally:
+            pending = list(app_instance.state.stream_tasks)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
     app = FastAPI(
         title="Nabdbot Backend API (Slice 1 Dev)",
@@ -254,6 +394,7 @@ def create_app(
     app.state.store = effective_store
     app.state.gateway = effective_gateway
     app.state.policy_engine = effective_policy
+    app.state.stream_tasks = set()
 
     app.add_middleware(
         _RequestContextMiddleware,
@@ -449,9 +590,10 @@ def create_app(
         )
         assert user_msg is not None
 
-        app.state.store.update_run(
+        running_run = app.state.store.update_run(
             user_id=auth.user_id, run_id=run.id, status="running"
         )
+        assert running_run is not None
         app.state.store.append_run_event(
             user_id=auth.user_id,
             run_id=run.id,
@@ -474,12 +616,35 @@ def create_app(
         gateway_messages = [
             {"role": m.role, "content": m.content} for m in history
         ]
+        request_id = getattr(request.state, "request_id", None)
+
+        if payload.stream:
+            task = asyncio.create_task(
+                _generate_stream_reply(
+                    store=app.state.store,
+                    gateway=app.state.gateway,
+                    user_id=auth.user_id,
+                    conversation_id=conversation_id,
+                    run_id=run.id,
+                    mode=effective_mode,
+                    gateway_messages=gateway_messages,
+                    request_id=request_id,
+                    provider_key=provider_key,
+                )
+            )
+            app.state.stream_tasks.add(task)
+            task.add_done_callback(app.state.stream_tasks.discard)
+            return {
+                "run": _serialize_run(running_run),
+                "user_message": _serialize_message(user_msg),
+                "assistant_message": None,
+            }
 
         try:
             result = await app.state.gateway.generate_chat_reply(
                 messages=gateway_messages,
                 mode=effective_mode,
-                request_id=getattr(request.state, "request_id", None),
+                request_id=request_id,
                 provider_key=provider_key,
             )
         except GatewayError as exc:
@@ -650,6 +815,7 @@ def create_app(
         async def event_stream() -> AsyncIterator[str]:
             nonlocal last_event_id
             started = time.monotonic()
+            last_heartbeat = started
 
             while True:
                 events = app.state.store.list_run_events(
@@ -671,25 +837,55 @@ def create_app(
                         },
                     )
 
-                yield _format_sse(
-                    None,
-                    "heartbeat",
-                    {"run_id": run_id, "ts": _iso(datetime.now(timezone.utc))},
-                )
+                if events:
+                    last_heartbeat = time.monotonic()
 
                 run = app.state.store.get_run(
                     user_id=ticket.user_id, run_id=run_id
                 )
                 if run is None or run.status in _TERMINAL_RUN_STATUSES:
+                    while True:
+                        remaining = app.state.store.list_run_events(
+                            user_id=ticket.user_id,
+                            run_id=run_id,
+                            after_event_id=last_event_id,
+                        )
+                        if not remaining:
+                            break
+                        for evt in remaining:
+                            last_event_id = evt.id
+                            yield _format_sse(
+                                evt.id,
+                                evt.event_type,
+                                {
+                                    **evt.payload,
+                                    "created_at": _iso(evt.created_at),
+                                },
+                            )
+                    yield _format_sse(
+                        None,
+                        "heartbeat",
+                        {"run_id": run_id, "ts": _iso(datetime.now(timezone.utc))},
+                    )
                     break
 
-                if time.monotonic() - started >= max_stream_seconds:
+                now = time.monotonic()
+                if now - last_heartbeat >= heartbeat_interval:
+                    yield _format_sse(
+                        None,
+                        "heartbeat",
+                        {"run_id": run_id, "ts": _iso(datetime.now(timezone.utc))},
+                    )
+                    last_heartbeat = now
+                    now = time.monotonic()
+
+                if now - started >= max_stream_seconds:
                     break
 
                 if await request.is_disconnected():
                     break
 
-                await asyncio.sleep(heartbeat_interval)
+                await asyncio.sleep(_SSE_POLL_INTERVAL_SECONDS)
 
         return StreamingResponse(
             event_stream(),
