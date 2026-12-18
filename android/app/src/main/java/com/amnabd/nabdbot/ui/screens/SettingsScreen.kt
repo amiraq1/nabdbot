@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Language
@@ -25,22 +26,37 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
+import com.amnabd.nabdbot.data.BackendException
+import com.amnabd.nabdbot.data.BackendSettings
+import com.amnabd.nabdbot.data.NabdbotApi
 import com.amnabd.nabdbot.ui.theme.NabdbotSpacing
+import com.amnabd.nabdbot.ui.theme.NabdbotTheme
 
 @Composable
 fun SettingsScreen(
@@ -51,6 +67,25 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
+    val extendedColors = NabdbotTheme.extendedColors
+    val context = LocalContext.current
+    val backendSettings = remember { BackendSettings(context) }
+    var baseUrl by rememberSaveable { mutableStateOf(backendSettings.baseUrl) }
+    var devToken by remember { mutableStateOf(backendSettings.devToken) }
+    var showToken by rememberSaveable { mutableStateOf(false) }
+    var isSaving by rememberSaveable { mutableStateOf(false) }
+    var isTesting by rememberSaveable { mutableStateOf(false) }
+    var testResult by rememberSaveable { mutableStateOf<String?>(null) }
+    var testResultIsError by rememberSaveable { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    // Refresh persisted values if another writer (e.g. process death/restore) changed them.
+    LaunchedEffect(Unit) {
+        val current = backendSettings.load()
+        baseUrl = current.baseUrl
+        devToken = current.devToken
+    }
+
     var showDeleteDialog by remember { mutableStateOf(false) }
     var deleteRequestedInDemo by remember { mutableStateOf(false) }
 
@@ -196,6 +231,230 @@ fun SettingsScreen(
                         checked = isRtl,
                         onCheckedChange = onToggleRtl
                     )
+                }
+            }
+        }
+
+        // Backend Connection Card
+        Surface(
+            shape = MaterialTheme.shapes.extraLarge,
+            color = colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(NabdbotSpacing.lg),
+                verticalArrangement = Arrangement.spacedBy(NabdbotSpacing.md)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(NabdbotSpacing.sm)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Cloud,
+                        contentDescription = null,
+                        tint = colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = if (isRtl) "خادم الخلفية" else "Backend",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colorScheme.onSurface
+                    )
+                }
+                Text(
+                    text = if (isRtl) {
+                        "عنوان الخادم الخلفي ورمز المطوّر المحلي (لا تُسجَّل أي قيمة في السجلات)."
+                    } else {
+                        "Backend base URL and local dev token (never logged)."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { baseUrl = it },
+                    label = {
+                        Text(
+                            text = if (isRtl) "عنوان الخادم الخلفي (URL)" else "Backend URL"
+                        )
+                    },
+                    placeholder = {
+                        Text(
+                            text = "https://api.example.com",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    },
+                    supportingText = {
+                        Text(
+                            text = if (isRtl) "بادئة أساسية بدون شرطة مائلة في النهاية." else "Base URL without a trailing slash.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    },
+                    singleLine = true,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = NabdbotSpacing.minTouchTarget)
+                )
+
+                OutlinedTextField(
+                    value = devToken,
+                    onValueChange = { devToken = it },
+                    label = {
+                        Text(
+                            text = if (isRtl) "رمز المطوّر" else "Dev Token"
+                        )
+                    },
+                    singleLine = true,
+                    visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = if (showToken) KeyboardType.Text else KeyboardType.Password
+                    ),
+                    trailingIcon = {
+                        TextButton(onClick = { showToken = !showToken }) {
+                            Text(
+                                text = if (showToken) {
+                                    if (isRtl) "إخفاء" else "Hide"
+                                } else {
+                                    if (isRtl) "إظهار" else "Show"
+                                },
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    },
+                    supportingText = {
+                        Text(
+                            text = if (isRtl) {
+                                "يُخزَّن محلياً عبر SharedPreferences بدون تشفير — للتطوير فقط."
+                            } else {
+                                "Stored in plain, unencrypted SharedPreferences — dev-only."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    },
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = NabdbotSpacing.minTouchTarget)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(NabdbotSpacing.sm)
+                ) {
+                    Button(
+                        onClick = {
+                            isSaving = true
+                            val ok = backendSettings.save(baseUrl, devToken)
+                            isSaving = false
+                            baseUrl = backendSettings.baseUrl
+                            devToken = backendSettings.devToken
+                            testResult = if (ok) {
+                                if (isRtl) "تم حفظ إعدادات الخادم." else "Backend settings saved."
+                            } else {
+                                if (isRtl) "تعذّر الحفظ: عنوان الخادم فارغ." else "Save failed: backend URL is empty."
+                            }
+                            testResultIsError = !ok
+                        },
+                        enabled = !isSaving && !isTesting,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = NabdbotSpacing.minTouchTarget)
+                    ) {
+                        Text(
+                            text = if (isRtl) "حفظ" else "Save",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val url = baseUrl.trim().trimEnd('/')
+                            val token = devToken
+                            if (url.isEmpty()) {
+                                testResultIsError = true
+                                testResult = if (isRtl) {
+                                    "أدخل عنوان الخادم الخلفي أولاً."
+                                } else {
+                                    "Enter the backend URL first."
+                                }
+                                return@OutlinedButton
+                            }
+                            isTesting = true
+                            testResult = null
+                            scope.launch {
+                                val healthResult = NabdbotApi.health(url, token)
+                                val result = if (healthResult.isSuccess) {
+                                    NabdbotApi.listConversations(url, token)
+                                } else {
+                                    healthResult
+                                }
+                                isTesting = false
+                                testResultIsError = result.isFailure
+                                testResult = result.fold(
+                                    onSuccess = {
+                                        if (isRtl) {
+                                            "الاتصال ناجح وتم التحقق من الرمز."
+                                        } else {
+                                            "Connection OK — token accepted."
+                                        }
+                                    },
+                                    onFailure = { error ->
+                                        val backendError = error as? BackendException
+                                        val isAuthFailure = backendError != null &&
+                                            (backendError.code == 401 || backendError.code == 403)
+                                        val message = backendError?.messageAr
+                                            ?: if (isRtl) {
+                                                "فشل الاتصال بالخادم الخلفي."
+                                            } else {
+                                                "Failed to reach backend."
+                                            }
+                                        when {
+                                            isAuthFailure && isRtl -> "فشل التحقق من الرمز: $message"
+                                            isAuthFailure -> "Authentication failed: $message"
+                                            isRtl -> "فشل الاتصال: $message"
+                                            else -> "Connection failed: $message"
+                                        }
+                                    }
+                                )
+                            }
+                        },
+                        enabled = !isTesting,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = NabdbotSpacing.minTouchTarget)
+                    ) {
+                        Text(
+                            text = if (isTesting) {
+                                if (isRtl) "جارٍ الاختبار..." else "Testing..."
+                            } else {
+                                if (isRtl) "اختبار الاتصال" else "Test Connection"
+                            },
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+
+                val resultText = testResult
+                if (resultText != null) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = if (testResultIsError) colorScheme.errorContainer else extendedColors.successContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = resultText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (testResultIsError) colorScheme.onErrorContainer else extendedColors.onSuccessContainer,
+                            modifier = Modifier.padding(NabdbotSpacing.md)
+                        )
+                    }
                 }
             }
         }
