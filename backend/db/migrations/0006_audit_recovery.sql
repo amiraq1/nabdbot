@@ -693,6 +693,7 @@ ALTER TABLE public.run_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.run_events FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS run_events_isolation_policy ON public.run_events;
+DROP POLICY IF EXISTS run_events_owner_retention_select ON public.run_events;
 DROP POLICY IF EXISTS run_events_owner_retention_delete ON public.run_events;
 
 CREATE POLICY run_events_isolation_policy
@@ -701,6 +702,15 @@ CREATE POLICY run_events_isolation_policy
     TO nabdbot_owner, nabdbot_app, nabdbot_worker
     USING (user_id = NULLIF(pg_catalog.current_setting('app.current_user_id', true), '')::uuid)
     WITH CHECK (user_id = NULLIF(pg_catalog.current_setting('app.current_user_id', true), '')::uuid);
+
+CREATE POLICY run_events_owner_retention_select
+    ON public.run_events
+    FOR SELECT
+    TO nabdbot_owner
+    USING (
+        pg_catalog.current_setting('app.retention_purge', true) = 'true'
+        AND created_at < now() - INTERVAL '7 days'
+    );
 
 CREATE POLICY run_events_owner_retention_delete
     ON public.run_events
@@ -919,11 +929,22 @@ CREATE POLICY deleted_accounts_tombstone_admin_select_policy
 -- 5. Admin-only retention purge functions (7d run_events, 180d audit_log)
 -- ---------------------------------------------------------------------------
 -- Retain DELETE on public.audit_log ONLY for nabdbot_owner (confined by FORCE RLS
--- policy audit_log_owner_retention_delete requiring app.retention_purge = 'true'
--- and created_at < now() - INTERVAL '180 days'). Keep REVOKEd from all runtime roles.
+-- policies audit_log_owner_retention_select / audit_log_owner_retention_delete
+-- requiring app.retention_purge = 'true' and created_at < now() - INTERVAL '180 days').
+-- Keep DELETE REVOKEd from all runtime roles.
 GRANT DELETE ON TABLE public.audit_log TO nabdbot_owner;
 
+DROP POLICY IF EXISTS audit_log_owner_retention_select ON public.audit_log;
 DROP POLICY IF EXISTS audit_log_owner_retention_delete ON public.audit_log;
+CREATE POLICY audit_log_owner_retention_select
+    ON public.audit_log
+    FOR SELECT
+    TO nabdbot_owner
+    USING (
+        pg_catalog.current_setting('app.retention_purge', true) = 'true'
+        AND created_at < now() - INTERVAL '180 days'
+    );
+
 CREATE POLICY audit_log_owner_retention_delete
     ON public.audit_log
     FOR DELETE
@@ -1043,6 +1064,7 @@ DECLARE
     v_hash CHAR(64);
     v_deleted_user_id UUID;
     v_tombstone RECORD;
+    v_tombstone_found BOOLEAN := false;
 BEGIN
     v_ctx_user_id := NULLIF(pg_catalog.current_setting('app.current_user_id', true), '')::uuid;
     IF v_ctx_user_id IS NULL THEN
@@ -1099,10 +1121,11 @@ BEGIN
     INTO v_tombstone
     FROM public.deleted_accounts_tombstone AS t
     WHERE t.user_id_hash = v_hash;
+    v_tombstone_found := FOUND;
 
     PERFORM pg_catalog.set_config('app.account_deletion', 'false', true);
 
-    IF FOUND THEN
+    IF v_tombstone_found THEN
         RETURN QUERY SELECT
             'already_deleted'::TEXT,
             v_hash,
