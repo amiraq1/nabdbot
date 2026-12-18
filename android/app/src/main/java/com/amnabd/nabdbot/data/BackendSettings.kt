@@ -25,7 +25,7 @@ class BackendSettings(context: Context) {
         get() = prefs.getString(KEY_DEV_TOKEN, null).orEmpty()
 
     /** Reload settings from [prefs] (same process, fresh snapshot). */
-    fun load(): BackendSettings = BackendSettings(this)
+    fun load(): BackendSettings = this
 
     /**
      * Persist the backend configuration.
@@ -38,7 +38,7 @@ class BackendSettings(context: Context) {
         return prefs.edit()
             .putString(KEY_BASE_URL, url)
             .putString(KEY_DEV_TOKEN, devToken)
-            .apply()
+            .commit()
     }
 
     /** Clear all persisted backend configuration. */

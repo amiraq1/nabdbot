@@ -21,7 +21,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Retry
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledIconButton
@@ -344,7 +344,7 @@ private fun ErrorMessageCard(
                     .fillMaxWidth()
                     .heightIn(min = NabdbotSpacing.minTouchTarget)
             ) {
-                Icon(imageVector = Icons.Rounded.Retry, contentDescription = null)
+                Icon(imageVector = Icons.Rounded.Refresh, contentDescription = null)
                 Spacer(modifier = Modifier.width(NabdbotSpacing.sm))
                 Text(
                     text = if (isRtl) "إعادة المحاولة" else "Retry",

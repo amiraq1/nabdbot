@@ -32,7 +32,11 @@ class BackendException(
 
 /** Any failure from a call is normalized into an Arabic-facing [BackendException]. */
 internal fun Throwable.toBackendException(): BackendException = when (this) {
-    is BackendException -> copy(messageAr = messageAr.ifBlank { "فشل الاتصال بالخادم الخلفي." })
+    is BackendException -> BackendException(
+            code = this.code,
+            messageAr = this.messageAr.ifBlank { "فشل الاتصال بالخادم الخلفي." },
+            cause = this.cause
+        )
     is IllegalArgumentException -> BackendException(0, "بيانات غير صالحة: ${message ?: "تحقق من المدخلات."}")
     else -> BackendException(0, "فشل الاتصال بالخادم الخلفي. تحقق من الشبكة وأعد المحاولة.", this)
 }
@@ -106,7 +110,7 @@ object NabdbotApi {
             } finally {
                 conn.disconnect()
             }
-        }.mapCatching { error -> error.toBackendException() }
+        }.mapCatching { error -> throw error.toBackendException() }
     }
 
     /**
@@ -136,7 +140,7 @@ object NabdbotApi {
             } finally {
                 conn.disconnect()
             }
-        }.mapCatching { error -> error.toBackendException() }
+        }.mapCatching { error -> throw error.toBackendException() }
     }
 
     /**
@@ -182,7 +186,7 @@ object NabdbotApi {
             } finally {
                 conn.disconnect()
             }
-        }.mapCatching { error -> error.toBackendException() }
+        }.mapCatching { error -> throw error.toBackendException() }
     }
 
     private fun requireValidBaseUrl(baseUrl: String) {
