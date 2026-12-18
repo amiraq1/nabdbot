@@ -189,7 +189,8 @@ jobs:
             backend/db/migrations/0002_core_tables.sql \
             backend/db/migrations/0003_rls.sql \
             backend/db/migrations/0004_auth_sessions.sql \
-            backend/db/migrations/0005_approvals_gateway.sql; do
+            backend/db/migrations/0005_approvals_gateway.sql \
+            backend/db/migrations/0006_audit_recovery.sql; do
             psql -v ON_ERROR_STOP=1 -h "${PG_HOST}" -p "${PG_PORT}" -U "${PG_SUPERUSER}" -d "${PG_DB}" -f "${sql_file}"
           done
 
@@ -216,7 +217,7 @@ jobs:
           export NABDBOT_TEST_AUDIT_DSN="postgresql://nabdbot_test_audit:${AUDIT_PASS}@${PG_HOST}:${PG_PORT}/${PG_DB}"
           export NABDBOT_TEST_ADMIN_DSN="postgresql://nabdbot_test_admin:${ADMIN_PASS}@${PG_HOST}:${PG_PORT}/${PG_DB}"
 
-          python -m pytest -v backend/tests/db/test_rls_isolation.py backend/tests/db/test_auth_sessions.py backend/tests/db/test_approvals_gateway.py
+          python -m pytest -v backend/tests/db/test_rls_isolation.py backend/tests/db/test_auth_sessions.py backend/tests/db/test_approvals_gateway.py backend/tests/db/test_audit_recovery.py
 
   python-unit-tests:
     name: Python Unit Tests (Pure Stdlib, Strict)
