@@ -62,7 +62,12 @@ private fun HttpURLConnection.executeBody(): String {
 }
 
 private fun httpErrorMessage(code: Int, body: String): String {
-    val detail = runCatching { JSONObject(body).optString("error") }.getOrNull().orEmpty()
+    val detail = runCatching {
+        JSONObject(body)
+            .optJSONObject("error")
+            ?.optString("message")
+            .orEmpty()
+    }.getOrNull().orEmpty()
     return when (code) {
         400 -> "طلب غير صالح. راجع البيانات وأعد المحاولة."
         401 -> "الرخصة/التوكن غير صالحة. تحقق من بيانات الدخول وأعد المحاولة."
@@ -128,6 +133,8 @@ object NabdbotApi {
                 conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 val body = buildString {
                     append("{\"title\":")
+                    append(jsonString("Nabdbot"))
+                    append(",\"default_mode\":")
                     append(jsonString(mode))
                     append('}')
                 }
@@ -147,7 +154,30 @@ object NabdbotApi {
     }
 
     /**
-     * POST /api/chat/conversations/{id}/messages — sends a message and returns the
+     * GET /v1/conversations — authenticated endpoint used to verify the token.
+     * Resolves with the raw response body.
+     */
+    suspend fun listConversations(
+        baseUrl: String,
+        token: String = ""
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            requireValidBaseUrl(baseUrl)
+            val conn = URL("${normalizeBaseUrl(baseUrl)}/v1/conversations").openConnection() as HttpURLConnection
+            try {
+                conn.requestMethod = "GET"
+                conn.applyCommon(token)
+                Result.success(conn.executeBody().ifEmpty { "{}" })
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            Result.failure(e.toBackendException())
+        }
+    }
+
+    /**
+     * POST /v1/conversations/{id}/messages — sends a message and returns the
      * parsed [ChatReply]. [mode] is one of `discussion` / `execute`.
      */
     suspend fun sendMessage(
@@ -159,9 +189,9 @@ object NabdbotApi {
     ): Result<ChatReply> = withContext(Dispatchers.IO) {
         try {
             requireValidBaseUrl(baseUrl)
-            require(conversationId.isNotBlank()) { BackendException(0, "معرّف المحادثة فارغ.") }
+            if (conversationId.isBlank()) throw BackendException(0, "معرّف المحادثة فارغ.")
             val conn = URL(
-                "$baseUrl/api/chat/conversations/${encodePath(conversationId)}/messages"
+                "${normalizeBaseUrl(baseUrl)}/v1/conversations/${encodePath(conversationId)}/messages"
             ).openConnection() as HttpURLConnection
             try {
                 conn.requestMethod = "POST"
@@ -179,13 +209,18 @@ object NabdbotApi {
                     out.write(body.toByteArray(Charsets.UTF_8))
                 }
                 val json = JSONObject(conn.executeBody())
+                val assistant = json.optJSONObject("assistant_message")
+                val run = json.optJSONObject("run")
                 Result.success(
                     ChatReply(
-                        text = json.optString("text").ifEmpty { json.optString("reply") },
-                        provider = json.optString("provider").ifEmpty { "unknown" },
-                        model = json.optString("model").ifEmpty { "unknown" },
-                        runStatus = json.optString("run_status").ifEmpty { json.optString("status") }
-                            .ifEmpty { "unknown" }
+                        text = assistant?.optString("content").orEmpty(),
+                        provider = assistant?.optString("provider").orEmpty()
+                            .ifEmpty { run?.optString("provider").orEmpty() }
+                            .ifEmpty { "unknown" },
+                        model = assistant?.optString("model").orEmpty()
+                            .ifEmpty { run?.optString("model").orEmpty() }
+                            .ifEmpty { "unknown" },
+                        runStatus = run?.optString("status").orEmpty().ifEmpty { "unknown" }
                     )
                 )
             } finally {
@@ -197,8 +232,8 @@ object NabdbotApi {
     }
 
     private fun requireValidBaseUrl(baseUrl: String) {
-        require(normalizeBaseUrl(baseUrl).isNotEmpty()) {
-            BackendException(0, "عنوان الخادم الخلفي غير مضبوط.")
+        if (normalizeBaseUrl(baseUrl).isEmpty()) {
+            throw BackendException(0, "عنوان الخادم الخلفي غير مضبوط.")
         }
     }
 }

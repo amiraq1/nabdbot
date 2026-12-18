@@ -71,7 +71,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val backendSettings = remember { BackendSettings(context) }
     var baseUrl by rememberSaveable { mutableStateOf(backendSettings.baseUrl) }
-    var devToken by rememberSaveable { mutableStateOf(backendSettings.devToken) }
+    var devToken by remember { mutableStateOf(backendSettings.devToken) }
     var showToken by rememberSaveable { mutableStateOf(false) }
     var isSaving by rememberSaveable { mutableStateOf(false) }
     var isTesting by rememberSaveable { mutableStateOf(false) }
@@ -327,7 +327,11 @@ fun SettingsScreen(
                     },
                     supportingText = {
                         Text(
-                            text = if (isRtl) "تُخزَّن محلياً عبر SharedPreferences." else "Stored locally via SharedPreferences.",
+                            text = if (isRtl) {
+                                "يُخزَّن محلياً عبر SharedPreferences بدون تشفير — للتطوير فقط."
+                            } else {
+                                "Stored in plain, unencrypted SharedPreferences — dev-only."
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = colorScheme.onSurfaceVariant
                         )
@@ -384,24 +388,38 @@ fun SettingsScreen(
                             isTesting = true
                             testResult = null
                             scope.launch {
-                                val result = NabdbotApi.health(url, token)
+                                val healthResult = NabdbotApi.health(url, token)
+                                val result = if (healthResult.isSuccess) {
+                                    NabdbotApi.listConversations(url, token)
+                                } else {
+                                    healthResult
+                                }
                                 isTesting = false
                                 testResultIsError = result.isFailure
                                 testResult = result.fold(
-                                    onSuccess = { body ->
+                                    onSuccess = {
                                         if (isRtl) {
-                                            "الاتصال ناجح (${body.ifBlank { "ok" }})."
+                                            "الاتصال ناجح وتم التحقق من الرمز."
                                         } else {
-                                            "Connection OK (${body.ifBlank { "ok" }})."
+                                            "Connection OK — token accepted."
                                         }
                                     },
                                     onFailure = { error ->
-                                        val message = if (error is BackendException) {
-                                            error.messageAr
-                                        } else {
-                                            if (isRtl) "فشل الاتصال بالخادم الخلفي." else "Failed to reach backend."
+                                        val backendError = error as? BackendException
+                                        val isAuthFailure = backendError != null &&
+                                            (backendError.code == 401 || backendError.code == 403)
+                                        val message = backendError?.messageAr
+                                            ?: if (isRtl) {
+                                                "فشل الاتصال بالخادم الخلفي."
+                                            } else {
+                                                "Failed to reach backend."
+                                            }
+                                        when {
+                                            isAuthFailure && isRtl -> "فشل التحقق من الرمز: $message"
+                                            isAuthFailure -> "Authentication failed: $message"
+                                            isRtl -> "فشل الاتصال: $message"
+                                            else -> "Connection failed: $message"
                                         }
-                                        if (isRtl) "فشل الاتصال: $message" else "Connection failed: $message"
                                     }
                                 )
                             }

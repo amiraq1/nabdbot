@@ -33,6 +33,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,12 +79,17 @@ fun ChatScreen(
     var mode by rememberSaveable { mutableStateOf(ChatMode.DISCUSSION) }
     var inputText by rememberSaveable { mutableStateOf("") }
     var messages by remember { mutableStateOf<List<ChatMessage>>(emptyList()) }
+    var conversationId by remember { mutableStateOf<String?>(null) }
     var isSending by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var lastMessage by rememberSaveable { mutableStateOf<String?>(null) }
 
     val backendBaseUrl = backendSettings.baseUrl
     val isBackendConfigured = backendBaseUrl.isNotBlank()
+
+    LaunchedEffect(mode, backendBaseUrl) {
+        conversationId = null
+    }
 
     fun send(text: String) {
         val trimmed = text.trim()
@@ -114,23 +120,36 @@ fun ChatScreen(
         }
 
         scope.launch {
-            val conversationResult = NabdbotApi.createConversation(
-                baseUrl = baseUrl,
-                token = token,
-                mode = mode.name.lowercase()
-            )
-
-            val result = if (conversationResult.isSuccess) {
-                val conversationId = conversationResult.getOrNull().orEmpty()
+            val existingConversationId = conversationId
+            val result: Result<ChatReply> = if (existingConversationId != null) {
                 NabdbotApi.sendMessage(
                     baseUrl = baseUrl,
                     token = token,
-                    conversationId = conversationId,
+                    conversationId = existingConversationId,
                     content = trimmed,
                     mode = mode.name.lowercase()
                 )
             } else {
-                Result.failure(conversationResult.exceptionOrNull() ?: Exception("conversation failed"))
+                val conversationResult = NabdbotApi.createConversation(
+                    baseUrl = baseUrl,
+                    token = token,
+                    mode = mode.name.lowercase()
+                )
+                val createdId = conversationResult.getOrNull()
+                if (conversationResult.isSuccess && !createdId.isNullOrBlank()) {
+                    conversationId = createdId
+                    NabdbotApi.sendMessage(
+                        baseUrl = baseUrl,
+                        token = token,
+                        conversationId = createdId,
+                        content = trimmed,
+                        mode = mode.name.lowercase()
+                    )
+                } else {
+                    Result.failure(
+                        conversationResult.exceptionOrNull() ?: Exception("conversation failed")
+                    )
+                }
             }
 
             isSending = false

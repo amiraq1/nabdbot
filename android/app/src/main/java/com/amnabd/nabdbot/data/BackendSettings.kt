@@ -6,9 +6,11 @@ import android.content.SharedPreferences
 /**
  * Backend endpoint configuration persisted in SharedPreferences.
  *
- * The base URL is plain (non-encrypted) shared storage. The developer token is a
- * low-privilege local dev credential for wiring only; production session tokens
- * must be stored in Android Keystore / EncryptedSharedPreferences (ADR-001).
+ * Dev-only storage: both the base URL and the developer token are stored in
+ * plain (unencrypted) SharedPreferences. EncryptedSharedPreferences is not used
+ * because this wiring slice allows no new dependencies; the token is a
+ * low-privilege local dev credential only. Production session tokens must be
+ * stored in Android Keystore / EncryptedSharedPreferences (ADR-001).
  * Neither value is ever logged.
  */
 class BackendSettings(context: Context) {
@@ -18,7 +20,7 @@ class BackendSettings(context: Context) {
 
     /** Persisted backend base URL (no trailing slash). Empty if unset. */
     val baseUrl: String
-        get() = prefs.getString(KEY_BASE_URL, null)?.trim().orEmpty()
+        get() = prefs.getString(KEY_BASE_URL, null)?.trim()?.trimEnd('/').orEmpty()
 
     /** Persisted developer token. Empty if unset. Never logged. */
     val devToken: String
@@ -33,7 +35,7 @@ class BackendSettings(context: Context) {
      * @return true if both values were written; false when either input is blank.
      */
     fun save(baseUrl: String, devToken: String): Boolean {
-        val url = baseUrl.trim()
+        val url = baseUrl.trim().trimEnd('/')
         if (url.isEmpty()) return false
         return prefs.edit()
             .putString(KEY_BASE_URL, url)
