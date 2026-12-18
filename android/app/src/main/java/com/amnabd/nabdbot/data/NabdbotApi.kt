@@ -30,14 +30,9 @@ class BackendException(
     cause: Throwable? = null
 ) : IOException(messageAr, cause)
 
-internal fun BackendException.friendly(): BackendException {
-    val text = messageAr.ifBlank { "فشل الاتصال بالخادم الخلفي." }
-    return BackendException(code, text, cause)
-}
-
 /** Any failure from a call is normalized into an Arabic-facing [BackendException]. */
 internal fun Throwable.toBackendException(): BackendException = when (this) {
-    is BackendException -> this.friendly()
+    is BackendException -> copy(messageAr = messageAr.ifBlank { "فشل الاتصال بالخادم الخلفي." })
     is IllegalArgumentException -> BackendException(0, "بيانات غير صالحة: ${message ?: "تحقق من المدخلات."}")
     else -> BackendException(0, "فشل الاتصال بالخادم الخلفي. تحقق من الشبكة وأعد المحاولة.", this)
 }
@@ -63,10 +58,6 @@ private fun HttpURLConnection.executeBody(): String {
             code = code,
             messageAr = httpErrorMessage(code, text)
         )
-    } catch (e: BackendException) {
-        throw e
-    } catch (e: IOException) {
-        throw BackendException(0, "تعذّر الاتصال بالخادم الخلفي. تحقق من الشبكة وجرّب مرة أخرى.", e)
     } finally {
         stream?.close()
     }
@@ -107,16 +98,15 @@ object NabdbotApi {
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             requireValidBaseUrl(baseUrl)
-            val conn = URL("$baseUrl/health").openConnection() as HttpURLConnection.also {
-                it.requestMethod = "GET"
-                it.applyCommon(token)
-            }
+            val conn = URL("$baseUrl/health").openConnection() as HttpURLConnection
             try {
+                conn.requestMethod = "GET"
+                conn.applyCommon(token)
                 conn.executeBody().ifEmpty { "ok" }
             } finally {
                 conn.disconnect()
             }
-        }.mapCatching { it.toBackendException() }
+        }.mapCatching { error -> error.toBackendException() }
     }
 
     /**
@@ -130,16 +120,15 @@ object NabdbotApi {
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             requireValidBaseUrl(baseUrl)
-            val conn = URL("$baseUrl/api/chat/conversations").openConnection() as HttpURLConnection.also {
-                it.requestMethod = "POST"
-                it.doOutput = true
-                it.applyCommon(token)
-                it.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                it.outputStream.use { out ->
+            val conn = URL("$baseUrl/api/chat/conversations").openConnection() as HttpURLConnection
+            try {
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.applyCommon(token)
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.outputStream.use { out ->
                     out.write(jsonString("{\"mode\":${jsonString(mode)}}").toByteArray(Charsets.UTF_8))
                 }
-            }
-            try {
                 val json = JSONObject(conn.executeBody())
                 val id = json.optString("id").ifEmpty { json.optString("conversation_id") }
                 if (id.isBlank()) throw BackendException(0, "الخادم لم يُرجع معرّف محادثة.")
@@ -147,7 +136,7 @@ object NabdbotApi {
             } finally {
                 conn.disconnect()
             }
-        }.mapCatching { it.toBackendException() }
+        }.mapCatching { error -> error.toBackendException() }
     }
 
     /**
@@ -166,11 +155,12 @@ object NabdbotApi {
             require(conversationId.isNotBlank()) { BackendException(0, "معرّف المحادثة فارغ.") }
             val conn = URL(
                 "$baseUrl/api/chat/conversations/${encodePath(conversationId)}/messages"
-            ).openConnection() as HttpURLConnection.also {
-                it.requestMethod = "POST"
-                it.doOutput = true
-                it.applyCommon(token)
-                it.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            ).openConnection() as HttpURLConnection
+            try {
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.applyCommon(token)
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 val body = buildString {
                     append("{\"content\":")
                     append(jsonString(content))
@@ -178,11 +168,9 @@ object NabdbotApi {
                     append(jsonString(mode))
                     append('}')
                 }
-                it.outputStream.use { out ->
+                conn.outputStream.use { out ->
                     out.write(body.toByteArray(Charsets.UTF_8))
                 }
-            }
-            try {
                 val json = JSONObject(conn.executeBody())
                 ChatReply(
                     text = json.optString("text").ifEmpty { json.optString("reply") },
@@ -194,7 +182,7 @@ object NabdbotApi {
             } finally {
                 conn.disconnect()
             }
-        }.mapCatching { it.toBackendException() }
+        }.mapCatching { error -> error.toBackendException() }
     }
 
     private fun requireValidBaseUrl(baseUrl: String) {

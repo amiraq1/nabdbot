@@ -25,7 +25,7 @@ class BackendSettings(context: Context) {
         get() = prefs.getString(KEY_DEV_TOKEN, null).orEmpty()
 
     /** Reload settings from [prefs] (same process, fresh snapshot). */
-    fun load(): BackendSettings = BackendSettings(prefs.context)
+    fun load(): BackendSettings = BackendSettings(this)
 
     /**
      * Persist the backend configuration.
