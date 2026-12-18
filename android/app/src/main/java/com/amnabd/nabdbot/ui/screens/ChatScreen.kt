@@ -107,6 +107,7 @@ fun ChatScreen(
 
         val baseUrl = backendBaseUrl
         val token = backendSettings.devToken
+        val providerKey = backendSettings.providerKey
 
         if (!isBackendConfigured) {
             isSending = false
@@ -127,7 +128,8 @@ fun ChatScreen(
                     token = token,
                     conversationId = existingConversationId,
                     content = trimmed,
-                    mode = mode.name.lowercase()
+                    mode = mode.name.lowercase(),
+                    providerKey = providerKey
                 )
             } else {
                 val conversationResult = NabdbotApi.createConversation(
@@ -143,7 +145,8 @@ fun ChatScreen(
                         token = token,
                         conversationId = createdId,
                         content = trimmed,
-                        mode = mode.name.lowercase()
+                        mode = mode.name.lowercase(),
+                        providerKey = providerKey
                     )
                 } else {
                     Result.failure(
