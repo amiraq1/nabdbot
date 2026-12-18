@@ -8,6 +8,8 @@ from .client import (
     NOMASK_PROVIDER,
     GatewayError,
     GatewayResult,
+    GatewayStreamDelta,
+    GatewayStreamItem,
     ModelGateway,
     ModelGatewayProtocol,
 )
@@ -18,6 +20,8 @@ __all__ = [
     "NOMASK_PROVIDER",
     "GatewayError",
     "GatewayResult",
+    "GatewayStreamDelta",
+    "GatewayStreamItem",
     "ModelGateway",
     "ModelGatewayProtocol",
 ]
