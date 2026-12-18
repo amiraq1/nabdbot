@@ -1,6 +1,6 @@
-# أمان قاعدة البيانات والهجرات (`PR-1` — `SEC-01`، و`PR-2` — `SEC-04`/`SEC-07`، و`PR-3` — `SEC-02`/`SEC-09`)
+# أمان قاعدة البيانات والهجرات (`PR-1` — `SEC-01`، و`PR-2` — `SEC-04`/`SEC-07`، و`PR-3` — `SEC-02`/`SEC-09`، و`PR-5` — `SEC-05`/`SEC-13`)
 
-تُطبّق هذه الهجرات عزل البيانات الصلب (`FORCE ROW LEVEL SECURITY`) وفصل الأدوار في PostgreSQL وفق [`docs/PRD-v1.3.md`](../../docs/PRD-v1.3.md) (الأقسام `6.1`، `6.2`، `6.4`، `6.5`، `6.6`، `8`، و`TC-SEC-32`، `TC-SEC-33`، `TC-SEC-36` بما يشمل `TC-SEC-36a` و`TC-SEC-36b`، و`TC-SEC-37`، و`TC-SEC-39`، و`TC-SEC-42`، و`TC-SEC-44`)، مع الالتزام بـ [`ADR-003`](../../docs/adr/ADR-003-session-token-lifetimes.md) و[`ADR-006`](../../docs/adr/ADR-006-oidc-scopes-mvp-boundary.md) و[`ADR-008`](../../docs/adr/ADR-008-free-ai-providers.md) و[`config/timings.json`](../../config/timings.json).
+تُطبّق هذه الهجرات عزل البيانات الصلب (`FORCE ROW LEVEL SECURITY`) وفصل الأدوار في PostgreSQL وفق [`docs/PRD-v1.3.md`](../../docs/PRD-v1.3.md) (الأقسام `6.1`، `6.2`، `6.4`، `6.5`، `6.6`، `8`، و`TC-SEC-31`، `TC-SEC-32`، `TC-SEC-33`، `TC-SEC-36` بما يشمل `TC-SEC-36a` و`TC-SEC-36b`، و`TC-SEC-37`، `TC-SEC-39`، `TC-SEC-40`، `TC-SEC-42`، `TC-SEC-44`، `TC-SEC-47`)، مع الالتزام بـ [`ADR-003`](../../docs/adr/ADR-003-session-token-lifetimes.md) و[`ADR-004`](../../docs/adr/ADR-004-data-retention-and-account-purge.md) و[`ADR-006`](../../docs/adr/ADR-006-oidc-scopes-mvp-boundary.md) و[`ADR-008`](../../docs/adr/ADR-008-free-ai-providers.md) و[`config/timings.json`](../../config/timings.json).
 
 ---
 
@@ -13,6 +13,7 @@
 3. [`migrations/0003_rls.sql`](migrations/0003_rls.sql) — يُنفّذ ضمن معاملة تضبط `SET LOCAL ROLE nabdbot_owner` لتفعيل `ENABLE` و`FORCE ROW LEVEL SECURITY` على الجداول الحساسة وتطبيق الصلاحيات الدقيقة لكل دور.
 4. [`migrations/0004_auth_sessions.sql`](migrations/0004_auth_sessions.sql) — يُنفّذ ضمن معاملة تضبط `SET LOCAL ROLE nabdbot_owner` لإنشاء جداول المصادقة والجلسات (`identities`, `oidc_auth_challenges`, `sessions`, `refresh_tokens`) مع `ENABLE` و`FORCE ROW LEVEL SECURITY` وسياسات الفشل المغلق وصلاحيات `nabdbot_app` الدقيقة (بلا وصول لـ `nabdbot_worker` و`nabdbot_audit` و`nabdbot_admin`) ودوال `SECURITY INVOKER` مقيدة `search_path` للاستهلاك الذري لتحدي OIDC وتدوير `refresh_token` وإبطال الجلسة.
 5. [`migrations/0005_approvals_gateway.sql`](migrations/0005_approvals_gateway.sql) — يُنفّذ ضمن معاملة تضبط `SET LOCAL ROLE nabdbot_owner` لتشديد دورة حياة `approvals` (منع تعديل اللقطة الجامدة و`action_hash` وبقية الحقول الثابتة، وإضافة دوال `SECURITY INVOKER` مقيدة `search_path` ومحصورة التنفيذ في `nabdbot_app`: `decide_approval` و`consume_approval` و`expire_approvals`)، وإنشاء سجل مزودي النماذج `model_providers` (بمزود `nomask/solar-mini-4-5` الأساسي المفعّل بحد `50 RPM / 2,000,000 TPM`، و`cloudflare/gpt-oss-120b` معطّلاً لحين إعادة فحص المصادقة، و`nvidia/kimi-k3.1-pro` احتياطياً ثانياً وفق `ADR-008`) وجدول سياسة البوابة `model_gateway_config` بقيد `CHECK (allow_paid_fallback = false)`، وجدول `usage_quotas` بـ `ENABLE` و`FORCE ROW LEVEL SECURITY` وروابط مركبة آمنة مع دالتي `reserve_model_quota` (حجز ذري عبر `INSERT ... ON CONFLICT DO UPDATE` للنافذتين `minute`/`day`) و`settle_model_quota`.
+6. [`migrations/0006_audit_recovery.sql`](migrations/0006_audit_recovery.sql) — يُنفّذ ضمن معاملة تضبط `SET LOCAL ROLE nabdbot_owner` لتوسيع `audit_log` بسلسلة التجزئة SHA-256 (`prev_hash`، `entry_hash` بقيود regex سداسية عشرية، `sequence`) وربط `intent`/`outcome`/`unresolved` عبر `correlation_id`، وإضافة دالتي `record_audit_intent` و`record_audit_outcome` (`SECURITY INVOKER`، `search_path` مقيد، حصرية التنفيذ لـ `nabdbot_app` بدلالة فشل مغلق موثقة) ومشاهد `security_invoker=true` لكشف التلاعب (`audit_log_chain_verification`) وقائمة الحالات غير المحسومة (`audit_unresolved_intents`)؛ وإنشاء جدول `run_events` (بـ `FORCE RLS` واحتفاظ `7` أيام)، وجدول `outbox` (بـ `FORCE RLS` وFK مركب مع `agent_runs` ودالتي `claim_outbox` بـ `FOR UPDATE SKIP LOCKED` و`complete_outbox` حصرياً لـ `nabdbot_worker`)، وجدول `deleted_accounts_tombstone` الخالي من PII (`user_id_hash`, `deleted_at`, `purge_after`)، ودوال التطهير الإدارية المحمية بحراس صريحين (`purge_run_events` بحد أدنى `7` أيام، `purge_audit_log` بحد أدنى `180` يوماً حصرياً لـ `nabdbot_admin` مع `p_confirm = true`)، ودالة `delete_user_account` لحذف بيانات المستخدم تتابعياً وإدراج الـ tombstone في معاملة واحدة بصورة متكررة الآمنة (`idempotent`) مع إبقاء `audit_log` معماً.
 
 توثّق [`queries/auth_rotation.sql`](queries/auth_rotation.sql) أنماط المعاملات القياسية لـ `OIDC` والتدوير الذري لرموز التحديث (`SELECT ... FOR UPDATE`) وكشف إعادة الاستخدام وإبطال العائلة.
 
@@ -24,17 +25,17 @@
 
 | الدور | الغرض | القيود والصلاحيات |
 | :--- | :--- | :--- |
-| **`nabdbot_owner`** | مالك الجداول ومنفذ الهجرات | يملك الجداول، `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. لا يتجاوز RLS بسبب `FORCE ROW LEVEL SECURITY`. |
-| **`nabdbot_app`** | دور تطبيق الخادم (FastAPI) | `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. وصول مقيد بـ RLS للجداول المملوكة للمستخدم وجداول المصادقة/الجلسات (`identities`, `sessions` CRUD؛ `oidc_auth_challenges`, `refresh_tokens` `SELECT`/`INSERT`/`UPDATE` فقط بلا `DELETE`؛ `usage_quotas` `SELECT`/`INSERT`/`UPDATE` فقط بلا `DELETE`؛ وتنفيذ دوال المصادقة والموافقات والحصص `SECURITY INVOKER`)، و`SELECT` فقط على `tools` و`model_providers` و`model_gateway_config`، و`INSERT`/`SELECT` على `audit_log` (ممنوع `UPDATE`/`DELETE`/`TRUNCATE`). |
-| **`nabdbot_worker`** | دور العامل غير المتزامن | `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. نفس حدود العزل الإلزامية قبل معالجة بيانات أي مستخدم، مع حصر صلاحيته على `SELECT` فقط على `users` و`tools` و`model_providers` و`model_gateway_config` (بلا `INSERT`/`UPDATE`/`DELETE`)، وبلا أي صلاحية على جداول المصادقة/الجلسات أو `usage_quotas` أو دوال `PR-2`/`PR-3`. |
-| **`nabdbot_audit`** | دور التدقيق والمراجعة | `INSERT` و`SELECT` على `audit_log` فقط؛ ممنوع عليه `UPDATE`/`DELETE`/`TRUNCATE`، وبلا أي صلاحية على جداول المستخدمين أو المصادقة/الجلسات أو `tools` أو جداول/دوال `Model Gateway`. |
-| **`nabdbot_admin`** | الدور الإداري للأدوات والنماذج | `SELECT`/`INSERT`/`UPDATE`/`DELETE` على `tools` و`model_providers` و`SELECT`/`UPDATE` على `model_gateway_config` فقط (مع بقاء قيد `allow_paid_fallback = false` ملزماً للجميع)؛ بلا أي صلاحية على جداول المستخدمين أو المصادقة/الجلسات أو `usage_quotas` أو `audit_log`. |
+| **`nabdbot_owner`** | مالك الجداول ومنفذ الهجرات | يملك الجداول، `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. لا يتجاوز RLS بسبب `FORCE ROW LEVEL SECURITY`، ولا يحذف من `audit_log` إلا عبر سياسة `audit_log_owner_retention_delete` المقيدة بـ `app.retention_purge = 'true'` وعمر `> 180` يوماً. |
+| **`nabdbot_app`** | دور تطبيق الخادم (FastAPI) | `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. وصول مقيد بـ RLS للجداول المملوكة للمستخدم وجداول المصادقة/الجلسات (`identities`, `sessions`, `outbox` CRUD؛ `oidc_auth_challenges`, `refresh_tokens`, `usage_quotas` `SELECT`/`INSERT`/`UPDATE` فقط بلا `DELETE`؛ `run_events` `SELECT`/`INSERT` فقط؛ وتنفيذ دوال المصادقة والموافقات والحصص `SECURITY INVOKER` ودوال `record_audit_intent` و`record_audit_outcome` و`delete_user_account`)، و`SELECT` فقط على `tools` و`model_providers` و`model_gateway_config`، و`INSERT`/`SELECT` على `audit_log` ومشاهده (ممنوع `UPDATE`/`DELETE`/`TRUNCATE` وممنوع الوصول المباشر لـ `deleted_accounts_tombstone` أو دوال `outbox`/`purge_*`). |
+| **`nabdbot_worker`** | دور العامل غير المتزامن | `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`. نفس حدود العزل الإلزامية قبل معالجة بيانات أي مستخدم، مع حصر صلاحيته على `SELECT` فقط على `users` و`tools` و`model_providers` و`model_gateway_config` (بلا `INSERT`/`UPDATE`/`DELETE`)، و`SELECT`/`INSERT` على `run_events`، و`SELECT`/`INSERT`/`UPDATE` على `outbox` وتنفيذ `claim_outbox` (`FOR UPDATE SKIP LOCKED`) و`complete_outbox` حصرياً، وبلا أي صلاحية على جداول المصادقة/الجلسات أو `usage_quotas` أو `deleted_accounts_tombstone` أو دوال `PR-2`/`PR-3`/`record_audit_*`/`delete_user_account`/`purge_*`. |
+| **`nabdbot_audit`** | دور التدقيق والمراجعة | `INSERT` و`SELECT` على `audit_log` و`SELECT` على `audit_unresolved_intents` و`audit_log_chain_verification` وتنفيذ `compute_audit_entry_hash` فقط؛ ممنوع عليه `UPDATE`/`DELETE`/`TRUNCATE`، وبلا أي صلاحية على جداول المستخدمين أو المصادقة/الجلسات أو `tools` أو `outbox` أو `run_events` أو `deleted_accounts_tombstone` أو جداول/دوال `Model Gateway`. |
+| **`nabdbot_admin`** | الدور الإداري للأدوات والنماذج والاحتفاظ | `SELECT`/`INSERT`/`UPDATE`/`DELETE` على `tools` و`model_providers`، و`SELECT`/`UPDATE` على `model_gateway_config` (مع بقاء قيد `allow_paid_fallback = false` ملزماً للجميع)، و`SELECT` فقط على `deleted_accounts_tombstone`، وتنفيذ دالتي التطهير `purge_run_events` (`>= 7` أيام) و`purge_audit_log` (`>= 180` يوماً) بحراس التأكيد الصريح (`p_confirm = true`)؛ بلا أي صلاحية قراءة أو تعديل مباشرة على جداول المستخدمين أو المصادقة/الجلسات أو `usage_quotas` أو `outbox` أو `run_events` أو `audit_log`. |
 
 > **الأسماء المرجعية المعتمدة للأدوار (`Canonical Role Naming`):** تعد أسماء `nabdbot_owner` و`nabdbot_app` و`nabdbot_worker` و`nabdbot_audit` و`nabdbot_admin` هي الأسماء الرسمية المعتمدة في قاعدة البيانات والهجرات والاختبارات (مقابل الأسماء التصورية السابقة في وثائق التصميم مثل `db_owner` و`app_user` و`admin_role` و`audit_reader`/`audit_admin`).
 
 ---
 
-## 3. قاعدة `SET LOCAL` داخل معاملة قصيرة
+## 3. قاعدة `SET LOCAL` داخل معاملة قصيرة ودلالة الفشل المغلق (`Fail-Closed`)
 
 * يفتح التطبيق والعامل معاملة قصيرة (`BEGIN ... COMMIT/ROLLBACK`) ويضبطان في بدايتها:
   ```sql
@@ -43,6 +44,7 @@
 * **ممنوع** استخدام `SET app.current_user_id` على مستوى الجلسة؛ لأن تجمع الاتصالات (`Connection Pool` / `PgBouncer`) يعيد استخدام الاتصال نفسه لطلبات لاحقة، ما يسبب تسرب سياق بين مستخدمين.
 * `SET LOCAL` ينتهي أثره تلقائياً عند `COMMIT` أو `ROLLBACK`.
 * **الفشل المغلق (`Fail-Closed`):** تعتمد سياسات RLS على `NULLIF(current_setting('app.current_user_id', true), '')::uuid` (و`app.oidc_state_hash` لتحديات OIDC قبل الهوية، إضافةً إلى سياسات `SELECT`-فقط ضيقة عبر `app.oidc_provider`/`app.oidc_provider_subject` و`app.refresh_token_hash` لحل `user_id` قبل تثبيت `app.current_user_id`). عند غياب الهوية أو فراغها ترجع الاستعلامات **صفر صفوف** وتُرفض عمليات الكتابة صراحةً؛ وعند تمرير نص غير UUID يفشل التحويل فوراً.
+* **دلالة الفشل المغلق في التدقيق (`SEC-05`):** ترفض `record_audit_intent` و`record_audit_outcome` التنفيذ (`42501` / `23514` / `23503`) إذا غابت هوية `app.current_user_id` أو فسدت المدخلات أو لم يوجد سجل `intent` مقابل لـ `correlation_id`. يجب استدعاء `record_audit_intent` قبل أي أثر خارجي وإلغاء التنفيذ فوراً عند فشلها؛ وإذا نجح الأثر الخارجي وتعذر تسجيل `outcome`، تُوسم الحالة عبر `phase = 'unresolved'` و`outcome = 'unresolved'` وتظهر في `audit_unresolved_intents` مع قفل إعادة التنفيذ التلقائي. كما تمنع صلاحيات SQL (`REVOKE UPDATE, DELETE, TRUNCATE`) تعديل السجل من أدوار التشغيل، مع الاعتماد على التصدير الدوري لوجهة WORM مستقلة وسلسلة تجزئة `prev_hash`/`entry_hash` (`audit_log_chain_verification`) لكشف أي تلاعب على مستوى المضيف.
 
 ---
 
@@ -55,14 +57,14 @@
 
 ## 5. تشغيل اختبارات العزل محلياً
 
-تعتمد اختبارات [`../tests/db/test_rls_isolation.py`](../tests/db/test_rls_isolation.py) و[`../tests/db/test_auth_sessions.py`](../tests/db/test_auth_sessions.py) و[`../tests/db/test_approvals_gateway.py`](../tests/db/test_approvals_gateway.py) على `pytest` و`psycopg` ومتغيرات البيئة الآتية:
+تعتمد اختبارات [`../tests/db/test_rls_isolation.py`](../tests/db/test_rls_isolation.py) و[`../tests/db/test_auth_sessions.py`](../tests/db/test_auth_sessions.py) و[`../tests/db/test_approvals_gateway.py`](../tests/db/test_approvals_gateway.py) و[`../tests/db/test_audit_recovery.py`](../tests/db/test_audit_recovery.py) على `pytest` و`psycopg` ومتغيرات البيئة الآتية:
 
 * `NABDBOT_TEST_OWNER_DSN`
 * `NABDBOT_TEST_APP_DSN`
 * `NABDBOT_TEST_WORKER_DSN`
 * `NABDBOT_TEST_AUDIT_DSN`
 * `NABDBOT_TEST_ADMIN_DSN`
-* `NABDBOT_TEST_SUPERUSER_DSN` (اختياري لاختبارات تبديل الدور المباشر وتنظيف السجلات في بيئة الاختبار المحلية)
+* `NABDBOT_TEST_SUPERUSER_DSN` (اختياري لاختبارات تبديل الدور المباشر وتنظيف السجلات والتحقق من كشف التلاعب في بيئة الاختبار المحلية)
 
 لتشغيل دورة اختبار معزولة عبر Docker بكلمات مرور عشوائية للجلسة:
 
