@@ -18,17 +18,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.RadioButtonChecked
-import androidx.compose.material.icons.rounded.RadioButtonUnchecked
-import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Retry
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -37,38 +36,33 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.amnabd.nabdbot.data.BackendException
+import com.amnabd.nabdbot.data.BackendSettings
+import com.amnabd.nabdbot.data.ChatReply
+import com.amnabd.nabdbot.data.NabdbotApi
 import com.amnabd.nabdbot.ui.theme.NabdbotSpacing
-import com.amnabd.nabdbot.ui.theme.NabdbotTheme
+import kotlinx.coroutines.launch
 
 private enum class ChatMode {
     DISCUSSION,
     EXECUTE
 }
 
-private enum class PlanStepStatus {
-    DONE,
-    ACTIVE,
-    PENDING
-}
-
-private data class DemoMessage(
-    val id: Int,
+private data class ChatMessage(
+    val id: String,
     val fromUser: Boolean,
-    val textAr: String,
-    val textEn: String
-)
-
-private data class DemoPlanStep(
-    val id: Int,
-    val titleAr: String,
-    val titleEn: String,
-    val status: PlanStepStatus
+    val text: String,
+    val provider: String? = null,
+    val model: String? = null
 )
 
 @Composable
@@ -77,50 +71,87 @@ fun ChatScreen(
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
-    val extendedColors = NabdbotTheme.extendedColors
+    val context = LocalContext.current
+    val backendSettings = remember { BackendSettings(context) }
+    val scope = rememberCoroutineScope()
 
-    var mode by remember { mutableStateOf(ChatMode.EXECUTE) }
-    var isStopped by remember { mutableStateOf(false) }
-    var inputText by remember { mutableStateOf("") }
+    var mode by rememberSaveable { mutableStateOf(ChatMode.DISCUSSION) }
+    var inputText by rememberSaveable { mutableStateOf("") }
+    var messages by remember { mutableStateOf<List<ChatMessage>>(emptyList()) }
+    var isSending by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var lastMessage by rememberSaveable { mutableStateOf<String?>(null) }
 
-    val demoMessages = remember {
-        listOf(
-            DemoMessage(
-                id = 1,
-                fromUser = true,
-                textAr = "لخّص تقرير الربع الرابع وجهّز مسودة بريد لإرسالها إلى الفريق.",
-                textEn = "Summarize the Q4 report and prepare a draft email for the team."
-            ),
-            DemoMessage(
-                id = 2,
-                fromUser = false,
-                textAr = "تم إعداد الملخص التنفيذي. في وضع التنفيذ سأجهز المسودة ثم أطلب موافقتك الصريحة قبل الإرسال إلى team-updates@example.com.",
-                textEn = "Executive summary ready. In Execute mode I will prepare the draft and request your explicit approval before sending to team-updates@example.com."
-            )
+    val backendBaseUrl = backendSettings.baseUrl
+    val isBackendConfigured = backendBaseUrl.isNotBlank()
+
+    fun send(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || isSending) return
+
+        val requestId = java.util.UUID.randomUUID().toString()
+        messages = messages + ChatMessage(
+            id = requestId,
+            fromUser = true,
+            text = trimmed
         )
-    }
+        lastMessage = trimmed
+        errorMessage = null
+        isSending = true
 
-    val planSteps = remember(isStopped) {
-        listOf(
-            DemoPlanStep(
-                id = 1,
-                titleAr = "قراءة مستند التقرير واستخلاص المؤشرات",
-                titleEn = "Read report document and extract KPIs",
-                status = PlanStepStatus.DONE
-            ),
-            DemoPlanStep(
-                id = 2,
-                titleAr = "صياغة مسودة البريد الإلكتروني بالعربية",
-                titleEn = "Draft email summary",
-                status = if (isStopped) PlanStepStatus.PENDING else PlanStepStatus.ACTIVE
-            ),
-            DemoPlanStep(
-                id = 3,
-                titleAr = "طلب بطاقة الموافقة النهائية قبل الإرسال",
-                titleEn = "Request final approval card before sending",
-                status = PlanStepStatus.PENDING
+        val baseUrl = backendBaseUrl
+        val token = backendSettings.devToken
+
+        if (!isBackendConfigured) {
+            isSending = false
+            messages = messages.dropLast(1)
+            errorMessage = if (isRtl) {
+                "عيّن عنوان الخادم الخلفي في الإعدادات (baseUrl) قبل الإرسال."
+            } else {
+                "Set the backend base URL in Settings before sending."
+            }
+            return
+        }
+
+        scope.launch {
+            val conversationResult = NabdbotApi.createConversation(
+                baseUrl = baseUrl,
+                token = token,
+                mode = mode.name.lowercase()
             )
-        )
+
+            val result = if (conversationResult.isSuccess) {
+                val conversationId = conversationResult.getOrNull().orEmpty()
+                NabdbotApi.sendMessage(
+                    baseUrl = baseUrl,
+                    token = token,
+                    conversationId = conversationId,
+                    content = trimmed,
+                    mode = mode.name.lowercase()
+                )
+            } else {
+                conversationResult
+            }
+
+            isSending = false
+            result.fold(
+                onSuccess = { reply: ChatReply ->
+                    messages = messages + ChatMessage(
+                        text = reply.text.ifBlank { if (isRtl) "لا يوجد رد نصي." else "No text reply." },
+                        provider = reply.provider,
+                        model = reply.model
+                    )
+                },
+                onFailure = { error ->
+                    // Keep the user's message so "Retry" can resend the same payload.
+                    errorMessage = if (error is BackendException) {
+                        error.messageAr
+                    } else {
+                        if (isRtl) "فشل إرسال الرسالة." else "Failed to send the message."
+                    }
+                }
+            )
+        }
     }
 
     Column(
@@ -140,13 +171,33 @@ fun ChatScreen(
         ModeToggleRow(
             mode = mode,
             isRtl = isRtl,
-            onModeChange = {
-                mode = it
-                isStopped = false
-            }
+            onModeChange = { mode = it }
         )
 
         Spacer(modifier = Modifier.height(NabdbotSpacing.md))
+
+        if (!isBackendConfigured) {
+            SetupPromptCard(isRtl = isRtl)
+            Spacer(modifier = Modifier.height(NabdbotSpacing.sm))
+        }
+
+        if (errorMessage != null) {
+            ErrorMessageCard(
+                message = errorMessage.orEmpty(),
+                isRtl = isRtl,
+                onRetry = { lastMessage?.let(::send) },
+                modifier = Modifier.padding(vertical = NabdbotSpacing.sm)
+            )
+            Spacer(modifier = Modifier.height(NabdbotSpacing.sm))
+        }
+
+        if (isSending) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = NabdbotSpacing.xs)
+            )
+        }
 
         LazyColumn(
             modifier = Modifier
@@ -155,25 +206,11 @@ fun ChatScreen(
             verticalArrangement = Arrangement.spacedBy(NabdbotSpacing.md),
             contentPadding = PaddingValues(vertical = NabdbotSpacing.xs)
         ) {
-            items(demoMessages, key = { it.id }) { message ->
+            items(messages, key = { it.id }) { message ->
                 ChatBubble(
                     message = message,
                     isRtl = isRtl
                 )
-            }
-
-            if (mode == ChatMode.EXECUTE) {
-                item {
-                    AgentPlanCard(
-                        steps = planSteps,
-                        isStopped = isStopped,
-                        isRtl = isRtl,
-                        onStopClick = { isStopped = true },
-                        onResumeClick = { isStopped = false },
-                        pulseTeal = extendedColors.pulseTeal,
-                        successColor = extendedColors.success
-                    )
-                }
             }
         }
 
@@ -196,12 +233,18 @@ fun ChatScreen(
                 },
                 shape = RoundedCornerShape(24.dp),
                 singleLine = true,
+                enabled = !isSending,
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = NabdbotSpacing.minTouchTarget)
             )
             FilledIconButton(
-                onClick = { inputText = "" },
+                onClick = {
+                    val text = inputText
+                    send(text)
+                    inputText = ""
+                },
+                enabled = !isSending && inputText.isNotBlank(),
                 colors = IconButtonDefaults.filledIconButtonColors(
                     containerColor = colorScheme.primary,
                     contentColor = colorScheme.onPrimary
@@ -211,6 +254,101 @@ fun ChatScreen(
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.Send,
                     contentDescription = if (isRtl) "إرسال" else "Send"
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SetupPromptCard(isRtl: Boolean) {
+    val colorScheme = MaterialTheme.colorScheme
+
+    Surface(
+        shape = MaterialTheme.shapes.extraLarge,
+        color = colorScheme.secondaryContainer,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(NabdbotSpacing.lg),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(NabdbotSpacing.md)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.CloudOff,
+                contentDescription = null,
+                tint = colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(32.dp)
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = if (isRtl) "تحقق من الإعدادات" else "Check your settings",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colorScheme.onSecondaryContainer
+                )
+                Text(
+                    text = if (isRtl) {
+                        "عيّن عنوان الخادم الخلفي (baseUrl) في الإعدادات (Settings) لإرسال الرسائل."
+                    } else {
+                        "Set the backend URL (baseUrl) in Settings (الإعدادات) before sending messages."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colorScheme.onSecondaryContainer
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ErrorMessageCard(
+    message: String,
+    isRtl: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colorScheme = MaterialTheme.colorScheme
+
+    Surface(
+        shape = MaterialTheme.shapes.extraLarge,
+        color = colorScheme.errorContainer,
+        border = BorderStroke(1.dp, colorScheme.error),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(NabdbotSpacing.lg),
+            verticalArrangement = Arrangement.spacedBy(NabdbotSpacing.md)
+        ) {
+            Text(
+                text = if (isRtl) "تعذّر إرسال الرسالة." else "Could not send the message.",
+                style = MaterialTheme.typography.titleSmall,
+                color = colorScheme.onErrorContainer
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colorScheme.onErrorContainer
+            )
+            Button(
+                onClick = onRetry,
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colorScheme.error,
+                    contentColor = colorScheme.onError
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = NabdbotSpacing.minTouchTarget)
+            ) {
+                Icon(imageVector = Icons.Rounded.Retry, contentDescription = null)
+                Spacer(modifier = Modifier.width(NabdbotSpacing.sm))
+                Text(
+                    text = if (isRtl) "إعادة المحاولة" else "Retry",
+                    style = MaterialTheme.typography.labelLarge
                 )
             }
         }
@@ -287,7 +425,7 @@ private fun ModePillButton(
 
 @Composable
 private fun ChatBubble(
-    message: DemoMessage,
+    message: ChatMessage,
     isRtl: Boolean
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -302,9 +440,10 @@ private fun ChatBubble(
         colorScheme.onSurface
     }
 
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (message.fromUser) Arrangement.End else Arrangement.Start
+        horizontalAlignment = if (message.fromUser) Alignment.End else Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Surface(
             shape = MaterialTheme.shapes.extraLarge,
@@ -313,126 +452,22 @@ private fun ChatBubble(
             modifier = Modifier.fillMaxWidth(0.88f)
         ) {
             Text(
-                text = if (isRtl) message.textAr else message.textEn,
+                text = message.text,
                 style = MaterialTheme.typography.bodyLarge,
                 modifier = Modifier.padding(NabdbotSpacing.lg)
             )
         }
-    }
-}
-
-@Composable
-private fun AgentPlanCard(
-    steps: List<DemoPlanStep>,
-    isStopped: Boolean,
-    isRtl: Boolean,
-    onStopClick: () -> Unit,
-    onResumeClick: () -> Unit,
-    pulseTeal: androidx.compose.ui.graphics.Color,
-    successColor: androidx.compose.ui.graphics.Color
-) {
-    val colorScheme = MaterialTheme.colorScheme
-
-    Surface(
-        shape = MaterialTheme.shapes.extraLarge,
-        color = colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(NabdbotSpacing.lg),
-            verticalArrangement = Arrangement.spacedBy(NabdbotSpacing.md)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = if (isRtl) "خطة الوكيل النشطة" else "Active Agent Plan",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colorScheme.onSurface
-                )
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (isStopped) colorScheme.errorContainer else colorScheme.secondaryContainer
-                ) {
-                    Text(
-                        text = if (isStopped) {
-                            if (isRtl) "متوقف" else "Stopped"
-                        } else {
-                            if (isRtl) "قيد التنفيذ" else "Running"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (isStopped) colorScheme.onErrorContainer else colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                    )
-                }
-            }
-
-            steps.forEach { step ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(NabdbotSpacing.sm)
-                ) {
-                    val (icon, tint) = when (step.status) {
-                        PlanStepStatus.DONE -> Icons.Rounded.CheckCircle to successColor
-                        PlanStepStatus.ACTIVE -> Icons.Rounded.RadioButtonChecked to pulseTeal
-                        PlanStepStatus.PENDING -> Icons.Rounded.RadioButtonUnchecked to colorScheme.onSurfaceVariant
-                    }
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = tint,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        text = if (isRtl) step.titleAr else step.titleEn,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colorScheme.onSurface
-                    )
-                }
-            }
-
-            if (isStopped) {
-                Button(
-                    onClick = onResumeClick,
-                    shape = RoundedCornerShape(999.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colorScheme.secondary,
-                        contentColor = colorScheme.onSecondary
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = NabdbotSpacing.minTouchTarget)
-                ) {
-                    Icon(imageVector = Icons.Rounded.PlayArrow, contentDescription = null)
-                    Spacer(modifier = Modifier.width(NabdbotSpacing.sm))
-                    Text(
-                        text = if (isRtl) "استئناف العرض التجريبي" else "Resume Demo Plan",
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
-            } else {
-                Button(
-                    onClick = onStopClick,
-                    shape = RoundedCornerShape(999.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colorScheme.error,
-                        contentColor = colorScheme.onError
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = NabdbotSpacing.minTouchTarget)
-                ) {
-                    Icon(imageVector = Icons.Rounded.Stop, contentDescription = null)
-                    Spacer(modifier = Modifier.width(NabdbotSpacing.sm))
-                    Text(
-                        text = if (isRtl) "إيقاف التنفيذ" else "Stop Execution",
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
-            }
+        if (!message.fromUser) {
+            Text(
+                text = if (message.provider.isNullOrBlank() && message.model.isNullOrBlank()) {
+                    if (isRtl) "المحاكي" else "Assistant"
+                } else {
+                    listOfNotNull(message.provider, message.model).joinToString(" / ")
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = NabdbotSpacing.sm)
+            )
         }
     }
 }
