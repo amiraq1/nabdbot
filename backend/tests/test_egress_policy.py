@@ -12,7 +12,9 @@ import hashlib
 import ipaddress
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest import mock
 import zlib
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -93,6 +95,62 @@ class TestStdlibAndTimingsContract(unittest.TestCase):
             EgressPolicy(allowed_ports=frozenset({8080}))
         with self.assertRaises(ValueError):
             EgressPolicy(request_timeout_seconds=60)
+
+    def test_egress_policy_strict_types_and_content_types_subset(self) -> None:
+        # Valid subset of the 4 allowed content types succeeds and restricts MIME check
+        json_only = EgressPolicy(allowed_content_types=frozenset({"application/json"}))
+        self.assertEqual(json_only.allowed_content_types, frozenset({"application/json"}))
+        with self.assertRaises(ResponseValidationError):
+            validate_response_limits(content_type="text/html", policy=json_only)
+
+        # Disallowed, empty, non-set, or non-canonical allowed_content_types rejected
+        for bad_types in [
+            frozenset({"application/octet-stream"}),
+            frozenset({"text/html", "image/svg+xml"}),
+            frozenset(),
+            frozenset({"Text/HTML"}),
+            ["text/html"],
+        ]:
+            with self.subTest(bad_types=bad_types):
+                with self.assertRaises(ValueError):
+                    EgressPolicy(allowed_content_types=bad_types)  # type: ignore[arg-type]
+
+        # Reject bool, float, and non-finite numeric values on int fields
+        for kwargs in [
+            {"max_redirects": 2.9},
+            {"max_redirects": True},
+            {"max_redirects": False},
+            {"max_redirects": float("nan")},
+            {"max_redirects": float("inf")},
+            {"request_timeout_seconds": 15.0},
+            {"request_timeout_seconds": True},
+            {"request_timeout_seconds": float("nan")},
+            {"max_response_bytes": 65536.0},
+            {"max_response_bytes": True},
+            {"max_decompression_ratio": 5.5},
+            {"max_decompression_ratio": True},
+            {"max_decompression_ratio": float("inf")},
+            {"allowed_ports": frozenset({80.0})},
+            {"allow_idn": 1},
+        ]:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    EgressPolicy(**kwargs)  # type: ignore[arg-type]
+
+        # load_egress_policy rejects float/bool in JSON rather than truncating with int()
+        for bad_val in (2.9, True):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as tmp:
+                tmp.write(
+                    '{"egress_proxy": {'
+                    '"request_timeout_seconds": 15, '
+                    f'"max_redirects": {"true" if bad_val is True else bad_val}, '
+                    '"max_response_bytes": 2097152, '
+                    '"max_decompression_ratio": 10, '
+                    '"allowed_ports": [80, 443]}}'
+                )
+                tmp.flush()
+                with self.assertRaises(ValueError):
+                    load_egress_policy(tmp.name)
 
 
 class TestURLValidation(unittest.TestCase):
@@ -449,6 +507,7 @@ class TestRedirectChainValidation(unittest.TestCase):
             validate_redirect_chain(
                 "https://example.com/0",
                 ["/1", "/2", "/3", "/4"],
+                resolver=lambda h: ["93.184.216.34"],
             )
         self.assertEqual(ctx.exception.code, "SSRF_REDIRECT_LIMIT_EXCEEDED")
 
@@ -457,6 +516,7 @@ class TestRedirectChainValidation(unittest.TestCase):
             validate_redirect_chain(
                 "https://example.com/start",
                 ["http://example.com/downgraded"],
+                resolver=lambda h: ["93.184.216.34"],
             )
         self.assertEqual(ctx.exception.code, "SSRF_HTTPS_DOWNGRADE")
 
@@ -480,7 +540,11 @@ class TestRedirectChainValidation(unittest.TestCase):
         ]:
             with self.subTest(location=location):
                 with self.assertRaises((BlockedAddressError, BlockedHostError, URLValidationError)):
-                    validate_redirect_chain("http://example.com/start", [location])
+                    validate_redirect_chain(
+                        "http://example.com/start",
+                        [location],
+                        resolver=lambda h: ["93.184.216.34"],
+                    )
 
         # Redirect to an external-looking domain whose DNS resolves to private 10.0.0.1
         dns_map = {
@@ -493,6 +557,82 @@ class TestRedirectChainValidation(unittest.TestCase):
                 ["https://evil-target.example.org/secret"],
                 resolver=lambda h: dns_map[h],
             )
+
+    def test_redirect_fail_closed_dns_without_explicit_resolver(self) -> None:
+        dns_map = {
+            "example.com": ["93.184.216.34"],
+            "private-hop.example.org": ["10.0.0.1"],
+            "safe-hop.example.org": ["93.184.216.35"],
+        }
+
+        # Redirect to hostname resolving private is rejected WITHOUT explicit resolver
+        with mock.patch(
+            "app.egress.policy._default_getaddrinfo_resolver",
+            side_effect=lambda host, port: dns_map[host],
+        ):
+            with self.assertRaises(BlockedAddressError):
+                validate_redirect_chain(
+                    "https://example.com/start",
+                    ["https://private-hop.example.org/secret"],
+                )
+            with self.assertRaises(BlockedAddressError):
+                validate_redirect_hop(
+                    "https://example.com/start",
+                    "https://private-hop.example.org/secret",
+                    hop_number=1,
+                )
+
+            # Public resolution via default resolver populates dns_result on every hop
+            hops = validate_redirect_chain(
+                "https://example.com/start",
+                ["https://safe-hop.example.org/next"],
+            )
+            self.assertIsNotNone(hops[0].dns_result)
+            self.assertIsNotNone(hops[1].dns_result)
+            self.assertEqual(
+                hops[1].dns_result.pinned_ips,  # type: ignore[union-attr]
+                (ipaddress.IPv4Address("93.184.216.35"),),
+            )
+
+        # Also verify via socket.getaddrinfo seam without explicit resolver
+        with mock.patch(
+            "socket.getaddrinfo",
+            side_effect=lambda host, port, type=None: [
+                (2, 1, 6, "", ("93.184.216.34" if host == "example.com" else "127.0.0.1", port))
+            ],
+        ):
+            with self.assertRaises(BlockedAddressError):
+                validate_redirect_chain(
+                    "https://example.com/start",
+                    ["https://rebind-target.example.org/"],
+                )
+
+        # Default resolver failure fails closed (DNSValidationError)
+        with mock.patch(
+            "app.egress.policy._default_getaddrinfo_resolver",
+            side_effect=OSError("NXDOMAIN"),
+        ):
+            with self.assertRaises(DNSValidationError):
+                validate_redirect_chain("https://example.com/start", ["/next"])
+
+        # Reject bool/float/NaN hop_number and port
+        for bad_hop in (True, 1.5, float("nan")):
+            with self.subTest(bad_hop=bad_hop):
+                with self.assertRaises(RedirectValidationError):
+                    validate_redirect_hop(
+                        "https://example.com/start",
+                        "/next",
+                        hop_number=bad_hop,  # type: ignore[arg-type]
+                        resolver=lambda h: ["93.184.216.34"],
+                    )
+        for bad_port in (True, 443.0):
+            with self.subTest(bad_port=bad_port):
+                with self.assertRaises(URLValidationError):
+                    resolve_and_validate(
+                        "example.com",
+                        port=bad_port,  # type: ignore[arg-type]
+                        resolver=lambda h: ["93.184.216.34"],
+                    )
 
 
 class TestResponseLimitsAndMime(unittest.TestCase):
@@ -636,6 +776,154 @@ class TestResponseLimitsAndMime(unittest.TestCase):
                 content_encoding="gzip, gzip",
             )
         self.assertEqual(ctx_enc.exception.code, "EGRESS_DISALLOWED_ENCODING")
+
+    def test_decompress_with_limit_rejects_truncated_trailing_multimember_and_empty(self) -> None:
+        sample = b"hello world! " * 8
+        gz_valid = gzip.compress(sample)
+        zlib_valid = zlib.compress(sample)
+        raw_comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        raw_valid = raw_comp.compress(sample) + raw_comp.flush()
+
+        # Truncated streams (missing trailer / EOF) must be rejected
+        for encoding, truncated in [
+            ("gzip", gz_valid[:-4]),
+            ("gzip", gz_valid[: len(gz_valid) // 2]),
+            ("x-gzip", gz_valid[:-2]),
+            ("deflate", zlib_valid[:-2]),
+            ("deflate", zlib_valid[:-4]),
+            ("deflate", raw_valid[:-2]),
+        ]:
+            with self.subTest(case="truncated", encoding=encoding, length=len(truncated)):
+                with self.assertRaises(ResponseValidationError) as ctx:
+                    decompress_with_limit(
+                        truncated,
+                        content_type="text/plain",
+                        content_encoding=encoding,
+                    )
+                self.assertEqual(ctx.exception.code, "EGRESS_DECOMPRESSION_ERROR")
+
+        # Trailing garbage / unused_data rejected (both single-chunk and multi-chunk)
+        for encoding, payload in [
+            ("gzip", gz_valid + b"TRAILING_GARBAGE"),
+            ("gzip", [gz_valid, b"TRAILING_GARBAGE"]),
+            ("x-gzip", gz_valid + b"\x00"),
+            ("deflate", zlib_valid + b"TRAILING_GARBAGE"),
+            ("deflate", [zlib_valid, b"EXTRA"]),
+            ("deflate", raw_valid + b"TRAILING_GARBAGE"),
+        ]:
+            with self.subTest(case="trailing", encoding=encoding):
+                with self.assertRaises(ResponseValidationError) as ctx:
+                    decompress_with_limit(
+                        payload,
+                        content_type="text/plain",
+                        content_encoding=encoding,
+                    )
+                self.assertEqual(ctx.exception.code, "EGRESS_DECOMPRESSION_ERROR")
+
+        # Multi-member gzip explicitly rejected (single chunk and chunked)
+        gz_member2 = gzip.compress(b"second member")
+        for payload in (gz_valid + gz_member2, [gz_valid, gz_member2]):
+            with self.subTest(case="multi-member-gzip"):
+                with self.assertRaises(ResponseValidationError) as ctx:
+                    decompress_with_limit(
+                        payload,
+                        content_type="text/plain",
+                        content_encoding="gzip",
+                    )
+                self.assertEqual(ctx.exception.code, "EGRESS_DECOMPRESSION_ERROR")
+
+        # Empty payload rejected for non-identity encoding
+        for encoding in ("gzip", "x-gzip", "deflate"):
+            for empty_payload in (b"", [b"", b""]):
+                with self.subTest(case="empty", encoding=encoding, payload=empty_payload):
+                    with self.assertRaises(ResponseValidationError) as ctx:
+                        decompress_with_limit(
+                            empty_payload,
+                            content_type="text/plain",
+                            content_encoding=encoding,
+                        )
+                    self.assertEqual(ctx.exception.code, "EGRESS_DECOMPRESSION_ERROR")
+
+        # Valid empty-content gzip stream (has gzip header+trailer) and empty identity still work
+        self.assertEqual(
+            decompress_with_limit(
+                gzip.compress(b""),
+                content_type="text/plain",
+                content_encoding="gzip",
+            ),
+            b"",
+        )
+        self.assertEqual(
+            decompress_with_limit(
+                b"",
+                content_type="text/plain",
+                content_encoding="identity",
+                content_length=0,
+            ),
+            b"",
+        )
+
+    def test_decompress_with_limit_enforces_exact_content_length_match(self) -> None:
+        raw_mixed = b"".join(
+            hashlib.sha256(f"cl-{i}".encode("ascii")).digest() for i in range(64)
+        )
+        gz_ok = gzip.compress(raw_mixed)
+        zlib_ok = zlib.compress(raw_mixed)
+
+        # Exact match as int and str succeeds
+        self.assertEqual(
+            decompress_with_limit(
+                gz_ok,
+                content_type="application/json",
+                content_encoding="gzip",
+                content_length=str(len(gz_ok)),
+            ),
+            raw_mixed,
+        )
+
+        # Mismatched Content-Length rejected for gzip, deflate, and identity
+        for encoding, payload, actual_len in [
+            ("gzip", gz_ok, len(gz_ok)),
+            ("deflate", zlib_ok, len(zlib_ok)),
+            ("identity", raw_mixed, len(raw_mixed)),
+        ]:
+            for bad_cl in (actual_len - 1, actual_len + 1, 0):
+                with self.subTest(encoding=encoding, bad_cl=bad_cl, actual_len=actual_len):
+                    with self.assertRaises(ResponseValidationError) as ctx:
+                        decompress_with_limit(
+                            payload,
+                            content_type="application/json",
+                            content_encoding=encoding,
+                            content_length=bad_cl,
+                        )
+                    self.assertEqual(ctx.exception.code, "EGRESS_CONTENT_LENGTH_MISMATCH")
+
+    def test_response_limits_rejects_non_finite_and_invalid_numeric_types(self) -> None:
+        for bad_elapsed in (float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(bad_elapsed=bad_elapsed):
+                with self.assertRaises(ResponseValidationError) as ctx:
+                    validate_response_limits(
+                        content_type="text/html",
+                        elapsed_seconds=bad_elapsed,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(ctx.exception.code, "EGRESS_INVALID_ELAPSED")
+
+        for bad_size in (float("nan"), float("inf"), 10.5, True, False):
+            with self.subTest(field="compressed_size", bad_size=bad_size):
+                with self.assertRaises(ResponseValidationError) as ctx:
+                    validate_response_limits(
+                        content_type="text/html",
+                        compressed_size=bad_size,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(ctx.exception.code, "EGRESS_INVALID_SIZE")
+
+            with self.subTest(field="decompressed_size", bad_size=bad_size):
+                with self.assertRaises(ResponseValidationError) as ctx:
+                    validate_response_limits(
+                        content_type="text/html",
+                        decompressed_size=bad_size,  # type: ignore[arg-type]
+                    )
+                self.assertEqual(ctx.exception.code, "EGRESS_INVALID_SIZE")
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from dataclasses import dataclass
 import inspect
 import ipaddress
 import json
+import math
 from pathlib import Path
 import re
 import socket
@@ -187,6 +188,13 @@ class ResponseValidationError(EgressPolicyError):
     """Raised when response size, decompression ratio, timeout, or MIME fails."""
 
 
+def _require_strict_int(value: Any, field_name: str) -> int:
+    """Validate that a policy/limit integer field is a real int (not bool or float)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer, got {type(value).__name__}")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class EgressPolicy:
     """Immutable egress policy limits loaded from ``config/timings.json``."""
@@ -201,6 +209,10 @@ class EgressPolicy:
     allow_idn: bool = True
 
     def __post_init__(self) -> None:
+        _require_strict_int(self.request_timeout_seconds, "request_timeout_seconds")
+        _require_strict_int(self.max_redirects, "max_redirects")
+        _require_strict_int(self.max_response_bytes, "max_response_bytes")
+        _require_strict_int(self.max_decompression_ratio, "max_decompression_ratio")
         if not (3 <= self.request_timeout_seconds <= 30):
             raise ValueError("request_timeout_seconds must be within [3, 30]")
         if not (0 <= self.max_redirects <= 3):
@@ -211,10 +223,33 @@ class EgressPolicy:
             )
         if not (1 <= self.max_decompression_ratio <= 10):
             raise ValueError("max_decompression_ratio must be within [1, 10]")
-        if not self.allowed_ports or not self.allowed_ports.issubset(ALLOWED_PORTS):
+        if (
+            not isinstance(self.allowed_ports, (frozenset, set))
+            or not self.allowed_ports
+            or not all(
+                isinstance(p, int) and not isinstance(p, bool) for p in self.allowed_ports
+            )
+            or not self.allowed_ports.issubset(ALLOWED_PORTS)
+        ):
             raise ValueError("allowed_ports must be a non-empty subset of {80, 443}")
-        if not self.allowed_schemes or not self.allowed_schemes.issubset(ALLOWED_SCHEMES):
+        if (
+            not isinstance(self.allowed_schemes, (frozenset, set))
+            or not self.allowed_schemes
+            or not all(isinstance(s, str) for s in self.allowed_schemes)
+            or not self.allowed_schemes.issubset(ALLOWED_SCHEMES)
+        ):
             raise ValueError("allowed_schemes must be a non-empty subset of {'http', 'https'}")
+        if (
+            not isinstance(self.allowed_content_types, (frozenset, set))
+            or not self.allowed_content_types
+            or not all(isinstance(ct, str) for ct in self.allowed_content_types)
+            or not self.allowed_content_types.issubset(ALLOWED_CONTENT_TYPES)
+        ):
+            raise ValueError(
+                f"allowed_content_types must be a non-empty subset of {sorted(ALLOWED_CONTENT_TYPES)}"
+            )
+        if not isinstance(self.allow_idn, bool):
+            raise ValueError("allow_idn must be a bool")
 
 
 DEFAULT_POLICY = EgressPolicy()
@@ -271,12 +306,23 @@ def load_egress_policy(timings_path: Path | str | None = None) -> EgressPolicy:
     path = Path(timings_path) if timings_path is not None else DEFAULT_TIMINGS_PATH
     data = json.loads(path.read_text(encoding="utf-8"))
     egress = data["egress_proxy"]
+    raw_ports = egress["allowed_ports"]
+    if isinstance(raw_ports, (str, bytes)) or not isinstance(raw_ports, Iterable):
+        raise ValueError("allowed_ports must be an iterable of integers")
     return EgressPolicy(
-        request_timeout_seconds=int(egress["request_timeout_seconds"]),
-        max_redirects=int(egress["max_redirects"]),
-        max_response_bytes=int(egress["max_response_bytes"]),
-        max_decompression_ratio=int(egress["max_decompression_ratio"]),
-        allowed_ports=frozenset(int(p) for p in egress["allowed_ports"]),
+        request_timeout_seconds=_require_strict_int(
+            egress["request_timeout_seconds"], "request_timeout_seconds"
+        ),
+        max_redirects=_require_strict_int(egress["max_redirects"], "max_redirects"),
+        max_response_bytes=_require_strict_int(
+            egress["max_response_bytes"], "max_response_bytes"
+        ),
+        max_decompression_ratio=_require_strict_int(
+            egress["max_decompression_ratio"], "max_decompression_ratio"
+        ),
+        allowed_ports=frozenset(
+            _require_strict_int(p, "allowed_ports[]") for p in raw_ports
+        ),
     )
 
 
@@ -388,7 +434,7 @@ def _parse_strict_port(raw_port: str, policy: EgressPolicy) -> int:
             "SSRF_INVALID_PORT", f"Leading zeros are not allowed in port: {raw_port!r}"
         )
     port = int(raw_port)
-    if port not in policy.allowed_ports:
+    if isinstance(port, bool) or not isinstance(port, int) or port not in policy.allowed_ports:
         raise URLValidationError(
             "SSRF_BLOCKED_PORT",
             f"Port {port} is not allowed; permitted ports are {sorted(policy.allowed_ports)}",
@@ -814,7 +860,7 @@ def resolve_and_validate(
         the outbound socket connection to an IP in ``result.pinned_ips`` without
         performing a second DNS lookup (see ``DNS_REBINDING_NOTE``).
     """
-    if port not in policy.allowed_ports:
+    if isinstance(port, bool) or not isinstance(port, int) or port not in policy.allowed_ports:
         raise URLValidationError(
             "SSRF_BLOCKED_PORT",
             f"Port {port} is not allowed; permitted ports are {sorted(policy.allowed_ports)}",
@@ -911,7 +957,11 @@ def validate_redirect_hop(
     resolver: Callable[..., Iterable[Any]] | None = None,
     policy: EgressPolicy = DEFAULT_POLICY,
 ) -> RedirectHopResult:
-    """Validate a single HTTP redirect hop (bounds, downgrade, URL, optional DNS)."""
+    """Validate a single HTTP redirect hop (bounds, downgrade, URL, fail-closed DNS)."""
+    if isinstance(hop_number, bool) or not isinstance(hop_number, int):
+        raise RedirectValidationError(
+            "SSRF_INVALID_REDIRECT_HOP", "Redirect hop_number must be an integer"
+        )
     if hop_number < 1:
         raise RedirectValidationError(
             "SSRF_INVALID_REDIRECT_HOP", "Redirect hop_number must be >= 1"
@@ -937,15 +987,11 @@ def validate_redirect_hop(
             f"Redirect downgrade from HTTPS ({previous.normalized_url}) to HTTP ({next_validated.normalized_url}) is forbidden",
         )
 
-    dns_result = (
-        resolve_and_validate(
-            next_validated.host,
-            next_validated.port,
-            resolver=resolver,
-            policy=policy,
-        )
-        if resolver is not None
-        else None
+    dns_result = resolve_and_validate(
+        next_validated.host,
+        next_validated.port,
+        resolver=resolver,
+        policy=policy,
     )
     return RedirectHopResult(
         hop_number=hop_number,
@@ -963,15 +1009,11 @@ def validate_redirect_chain(
 ) -> tuple[RedirectHopResult, ...]:
     """Validate an entire redirect chain starting at ``initial_url`` (max 3 redirects)."""
     initial_validated = validate_url(initial_url, policy=policy)
-    initial_dns = (
-        resolve_and_validate(
-            initial_validated.host,
-            initial_validated.port,
-            resolver=resolver,
-            policy=policy,
-        )
-        if resolver is not None
-        else None
+    initial_dns = resolve_and_validate(
+        initial_validated.host,
+        initial_validated.port,
+        resolver=resolver,
+        policy=policy,
     )
     hops: list[RedirectHopResult] = [
         RedirectHopResult(
@@ -1088,6 +1130,15 @@ def validate_response_limits(
 ) -> ResponseLimitsResult:
     """Validate response MIME type, Content-Length, size caps (2 MiB), ratio (10:1), and timeout (15s)."""
     if elapsed_seconds is not None:
+        if isinstance(elapsed_seconds, bool) or not isinstance(elapsed_seconds, (int, float)):
+            raise ResponseValidationError(
+                "EGRESS_INVALID_ELAPSED", "elapsed_seconds must be a finite number"
+            )
+        if not math.isfinite(elapsed_seconds):
+            raise ResponseValidationError(
+                "EGRESS_INVALID_ELAPSED",
+                "elapsed_seconds must be finite (not NaN or inf)",
+            )
         if elapsed_seconds < 0:
             raise ResponseValidationError(
                 "EGRESS_INVALID_ELAPSED", "elapsed_seconds must be non-negative"
@@ -1103,6 +1154,10 @@ def validate_response_limits(
     normalized_encoding = validate_content_encoding(content_encoding)
 
     if compressed_size is not None:
+        if isinstance(compressed_size, bool) or not isinstance(compressed_size, int):
+            raise ResponseValidationError(
+                "EGRESS_INVALID_SIZE", "compressed_size must be an integer"
+            )
         if compressed_size < 0:
             raise ResponseValidationError(
                 "EGRESS_INVALID_SIZE", "compressed_size must be non-negative"
@@ -1114,6 +1169,10 @@ def validate_response_limits(
             )
 
     if decompressed_size is not None:
+        if isinstance(decompressed_size, bool) or not isinstance(decompressed_size, int):
+            raise ResponseValidationError(
+                "EGRESS_INVALID_SIZE", "decompressed_size must be an integer"
+            )
         if decompressed_size < 0:
             raise ResponseValidationError(
                 "EGRESS_INVALID_SIZE", "decompressed_size must be non-negative"
@@ -1200,13 +1259,14 @@ def decompress_with_limit(
     output exceeds ``max_response_bytes`` (even mid-chunk via ``max_length``),
     or decompressed/compressed ratio exceeds ``max_decompression_ratio``.
     """
-    validate_response_limits(
+    header_limits = validate_response_limits(
         content_type=content_type,
         content_length=content_length,
         content_encoding=content_encoding,
         policy=policy,
     )
-    encoding = validate_content_encoding(content_encoding)
+    expected_length = header_limits.content_length
+    encoding = header_limits.content_encoding
     chunks: Iterable[bytes] = (payload,) if isinstance(payload, (bytes, bytearray)) else payload
 
     if encoding == "identity":
@@ -1219,7 +1279,17 @@ def decompress_with_limit(
                     "EGRESS_RESPONSE_TOO_LARGE",
                     f"Response body exceeded max_response_bytes={policy.max_response_bytes}",
                 )
+            if expected_length is not None and total > expected_length:
+                raise ResponseValidationError(
+                    "EGRESS_CONTENT_LENGTH_MISMATCH",
+                    f"Actual body size {total} bytes exceeds Content-Length {expected_length}",
+                )
             out.extend(chunk)
+        if expected_length is not None and total != expected_length:
+            raise ResponseValidationError(
+                "EGRESS_CONTENT_LENGTH_MISMATCH",
+                f"Actual body size {total} bytes does not match Content-Length {expected_length}",
+            )
         validate_response_limits(
             content_type=content_type,
             content_length=content_length,
@@ -1249,6 +1319,11 @@ def decompress_with_limit(
                 "EGRESS_RESPONSE_TOO_LARGE",
                 f"Compressed body exceeded max_response_bytes={policy.max_response_bytes}",
             )
+        if expected_length is not None and compressed_total > expected_length:
+            raise ResponseValidationError(
+                "EGRESS_CONTENT_LENGTH_MISMATCH",
+                f"Actual compressed body size {compressed_total} bytes exceeds Content-Length {expected_length}",
+            )
         remaining = policy.max_response_bytes - len(decompressed_out)
         try:
             piece = decomp.decompress(chunk, max_length=remaining + 1)
@@ -1274,6 +1349,17 @@ def decompress_with_limit(
                 "EGRESS_DECOMPRESSED_TOO_LARGE",
                 f"Decompressed payload exceeded max_response_bytes={policy.max_response_bytes}",
             )
+        if decomp.unused_data:
+            raise ResponseValidationError(
+                "EGRESS_DECOMPRESSION_ERROR",
+                "Trailing data or multi-member stream after end of compressed stream is forbidden",
+            )
+
+    if compressed_total == 0:
+        raise ResponseValidationError(
+            "EGRESS_DECOMPRESSION_ERROR",
+            f"Empty payload is invalid for Content-Encoding {encoding!r}",
+        )
 
     remaining = policy.max_response_bytes - len(decompressed_out)
     try:
@@ -1288,6 +1374,22 @@ def decompress_with_limit(
             f"Decompressed payload exceeded max_response_bytes={policy.max_response_bytes}",
         )
     decompressed_out.extend(tail)
+
+    if decomp.unused_data:
+        raise ResponseValidationError(
+            "EGRESS_DECOMPRESSION_ERROR",
+            "Trailing data or multi-member stream after end of compressed stream is forbidden",
+        )
+    if not decomp.eof:
+        raise ResponseValidationError(
+            "EGRESS_DECOMPRESSION_ERROR",
+            "Truncated or incomplete compressed stream (missing EOF)",
+        )
+    if expected_length is not None and compressed_total != expected_length:
+        raise ResponseValidationError(
+            "EGRESS_CONTENT_LENGTH_MISMATCH",
+            f"Actual compressed body size {compressed_total} bytes does not match Content-Length {expected_length}",
+        )
 
     decompressed_total = len(decompressed_out)
     validate_response_limits(
