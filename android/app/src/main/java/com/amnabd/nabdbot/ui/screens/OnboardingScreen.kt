@@ -803,10 +803,10 @@ private fun NabdGazeCreatureCanvas(
         )
 
         // Two big expressive heavy-lidded eyes tracking pointer / idle wander
-        val eyeRadiusX = baseRadius * 0.255f
-        val eyeRadiusY = baseRadius * 0.295f
-        val eyeSpacing = baseRadius * 0.30f
-        val eyeCenterY = center.y - baseRadius * 0.04f
+        val eyeRadiusX = baseRadius * 0.34f
+        val eyeRadiusY = baseRadius * 0.40f
+        val eyeSpacing = baseRadius * 0.36f
+        val eyeCenterY = center.y - baseRadius * 0.18f
         val rimStrokeWidth = 2.dp.toPx()
         val socketStrokeWidth = 1.2.dp.toPx()
 
