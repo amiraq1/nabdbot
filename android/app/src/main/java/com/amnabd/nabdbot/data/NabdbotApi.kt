@@ -179,12 +179,14 @@ object NabdbotApi {
                     out.write(body.toByteArray(Charsets.UTF_8))
                 }
                 val json = JSONObject(conn.executeBody())
-                ChatReply(
-                    text = json.optString("text").ifEmpty { json.optString("reply") },
-                    provider = json.optString("provider").ifEmpty { "unknown" },
-                    model = json.optString("model").ifEmpty { "unknown" },
-                    runStatus = json.optString("run_status").ifEmpty { json.optString("status") }
-                        .ifEmpty { "unknown" }
+                Result.success(
+                    ChatReply(
+                        text = json.optString("text").ifEmpty { json.optString("reply") },
+                        provider = json.optString("provider").ifEmpty { "unknown" },
+                        model = json.optString("model").ifEmpty { "unknown" },
+                        runStatus = json.optString("run_status").ifEmpty { json.optString("status") }
+                            .ifEmpty { "unknown" }
+                    )
                 )
             } finally {
                 conn.disconnect()
