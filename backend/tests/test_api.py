@@ -690,6 +690,365 @@ class TestBackendSlice1API(unittest.TestCase):
             )
         self.assertEqual(attempts_4xx["count"], 1)
 
+    def test_stream_flow_mock_transport_chunks_events_order_and_history(self) -> None:
+        timings = load_timings(TIMINGS_FILE)
+        provider_key = "stream-provider-secret"
+        captured_requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_requests.append(request)
+            sse_body = (
+                'data: {"model":"solar-mini-4-5","choices":[{"delta":{"content":"Hel"}}]}\n\n'
+                'data: {"model":"solar-mini-4-5","choices":[{"delta":{"content":"lo"}}]}\n\n'
+                'data: {"model":"solar-mini-4-5","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(
+                200,
+                content=sse_body.encode("utf-8"),
+                headers={"content-type": "text/event-stream"},
+            )
+
+        settings = self._make_settings(
+            dev_bearer_token="tok-stream", nomask_api_key=None
+        )
+        store = InMemoryStore()
+        gateway = ModelGateway(
+            settings,
+            timings,
+            transport=httpx.MockTransport(handler),
+        )
+        app = create_app(settings=settings, store=store, gateway=gateway)
+        headers = {"Authorization": "Bearer tok-stream"}
+
+        with TestClient(app) as client:
+            conv_id = client.post(
+                "/v1/conversations",
+                json={"title": "Streamed", "default_mode": "discussion"},
+                headers=headers,
+            ).json()["id"]
+
+            start_resp = client.post(
+                f"/v1/conversations/{conv_id}/messages",
+                json={"content": "hello stream", "stream": True},
+                headers={**headers, "X-Provider-Key": provider_key},
+            )
+            self.assertEqual(start_resp.status_code, 201)
+            body = start_resp.json()
+            self.assertEqual(body["run"]["status"], "running")
+            self.assertEqual(body["user_message"]["role"], "user")
+            self.assertIsNone(body["assistant_message"])
+            run_id = body["run"]["id"]
+
+            ticket_resp = client.post(
+                f"/v1/runs/{run_id}/stream-ticket", headers=headers
+            )
+            self.assertEqual(ticket_resp.status_code, 201)
+            ticket = ticket_resp.json()["ticket"]
+
+            sse_resp = client.get(
+                f"/v1/runs/{run_id}/events",
+                headers={"X-SSE-Ticket": ticket},
+            )
+            self.assertEqual(sse_resp.status_code, 200)
+            sse_text = sse_resp.text
+            self.assertIn("event: run.started", sse_text)
+            self.assertIn("event: message.delta", sse_text)
+            self.assertIn('"text":"Hel"', sse_text)
+            self.assertIn('"text":"lo"', sse_text)
+            self.assertIn("event: run.completed", sse_text)
+            self.assertIn('"provider":"nomask"', sse_text)
+            self.assertIn("event: heartbeat", sse_text)
+            self.assertNotIn(provider_key, sse_text)
+
+            run_resp = client.get(f"/v1/runs/{run_id}", headers=headers)
+            self.assertEqual(run_resp.status_code, 200)
+            run_body = run_resp.json()
+            self.assertEqual(run_body["status"], "completed")
+            self.assertEqual(run_body["provider"], NOMASK_PROVIDER)
+            self.assertEqual(run_body["model"], "solar-mini-4-5")
+
+            msgs_resp = client.get(
+                f"/v1/conversations/{conv_id}/messages", headers=headers
+            )
+            self.assertEqual(msgs_resp.status_code, 200)
+            items = msgs_resp.json()["items"]
+            self.assertEqual([m["role"] for m in items], ["user", "assistant"])
+            self.assertEqual(items[1]["content"], "Hello")
+            self.assertEqual(items[1]["provider"], NOMASK_PROVIDER)
+            self.assertEqual(items[1]["model"], "solar-mini-4-5")
+            self.assertNotIn(provider_key, msgs_resp.text)
+
+            convs_resp = client.get("/v1/conversations", headers=headers)
+            self.assertEqual(convs_resp.status_code, 200)
+            conv_items = convs_resp.json()["items"]
+            self.assertEqual(conv_items[0]["id"], conv_id)
+            self.assertEqual(conv_items[0]["title"], "Streamed")
+            self.assertNotIn(provider_key, convs_resp.text)
+
+        self.assertEqual(len(captured_requests), 1)
+        self.assertEqual(
+            captured_requests[0].headers.get("authorization"),
+            f"Bearer {provider_key}",
+        )
+        payload = json.loads(captured_requests[0].content)
+        self.assertIs(payload["stream"], True)
+        self.assertEqual(payload["model"], "solar-mini-4-5")
+
+        events = store.list_run_events(
+            user_id=settings.dev_user_id, run_id=run_id
+        )
+        assert events is not None
+        self.assertEqual(
+            [e.event_type for e in events],
+            [
+                "run.started",
+                "message.created",
+                "message.delta",
+                "message.delta",
+                "run.completed",
+            ],
+        )
+        self.assertEqual(events[2].payload["text"], "Hel")
+        self.assertEqual(events[3].payload["text"], "lo")
+        self.assertEqual(events[4].payload["provider"], NOMASK_PROVIDER)
+        self.assertEqual(events[4].payload["model"], "solar-mini-4-5")
+        self.assertNotIn(provider_key, json.dumps([e.payload for e in events]))
+
+    def test_stream_flow_dev_echo_emits_word_chunks_with_delay(self) -> None:
+        timings = load_timings(TIMINGS_FILE)
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(500, json={"error": "should not be called"})
+
+        settings = self._make_settings(
+            dev_bearer_token="tok-echo-stream", nomask_api_key=None
+        )
+        store = InMemoryStore()
+        gateway = ModelGateway(
+            settings,
+            timings,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=fake_sleep,
+        )
+        app = create_app(settings=settings, store=store, gateway=gateway)
+        headers = {"Authorization": "Bearer tok-echo-stream"}
+
+        with TestClient(app) as client:
+            conv_id = client.post(
+                "/v1/conversations",
+                json={"title": "Echo Stream", "default_mode": "discussion"},
+                headers=headers,
+            ).json()["id"]
+            start_resp = client.post(
+                f"/v1/conversations/{conv_id}/messages",
+                json={"content": "echo stream", "stream": True},
+                headers=headers,
+            )
+            self.assertEqual(start_resp.status_code, 201)
+            start_body = start_resp.json()
+            self.assertIsNone(start_body["assistant_message"])
+            run_id = start_body["run"]["id"]
+
+            ticket = client.post(
+                f"/v1/runs/{run_id}/stream-ticket", headers=headers
+            ).json()["ticket"]
+            sse_resp = client.get(
+                f"/v1/runs/{run_id}/events",
+                headers={"X-SSE-Ticket": ticket},
+            )
+            self.assertEqual(sse_resp.status_code, 200)
+            self.assertIn("event: message.delta", sse_resp.text)
+            self.assertIn("event: run.completed", sse_resp.text)
+            self.assertIn('"provider":"dev-echo"', sse_resp.text)
+
+            msgs = client.get(
+                f"/v1/conversations/{conv_id}/messages", headers=headers
+            ).json()["items"]
+            assistant = msgs[1]
+            self.assertEqual(assistant["provider"], DEV_ECHO_PROVIDER)
+            self.assertEqual(assistant["model"], "dev-echo")
+            self.assertIn("echo stream", assistant["content"])
+
+        events = store.list_run_events(
+            user_id=settings.dev_user_id, run_id=run_id
+        )
+        assert events is not None
+        deltas = [
+            e.payload["text"]
+            for e in events
+            if e.event_type == "message.delta"
+        ]
+        self.assertGreaterEqual(len(deltas), 2)
+        self.assertEqual("".join(deltas), assistant["content"])
+        self.assertEqual(events[-1].event_type, "run.completed")
+        self.assertTrue(sleeps)
+        self.assertTrue(all(delay > 0 for delay in sleeps))
+
+    def test_stream_flow_error_marks_run_failed_without_key_leakage(self) -> None:
+        timings = load_timings(TIMINGS_FILE)
+        provider_key = "stream-error-secret"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, json={"error": "bad request"})
+
+        settings = self._make_settings(
+            dev_bearer_token="tok-stream-err", nomask_api_key=None
+        )
+        store = InMemoryStore()
+        gateway = ModelGateway(
+            settings,
+            timings,
+            transport=httpx.MockTransport(handler),
+        )
+        app = create_app(settings=settings, store=store, gateway=gateway)
+        headers = {"Authorization": "Bearer tok-stream-err"}
+
+        with TestClient(app) as client:
+            conv_id = client.post(
+                "/v1/conversations",
+                json={"title": "Stream Error", "default_mode": "discussion"},
+                headers=headers,
+            ).json()["id"]
+            start_resp = client.post(
+                f"/v1/conversations/{conv_id}/messages",
+                json={"content": "fail stream", "stream": True},
+                headers={**headers, "X-Provider-Key": provider_key},
+            )
+            self.assertEqual(start_resp.status_code, 201)
+            run_id = start_resp.json()["run"]["id"]
+
+            ticket = client.post(
+                f"/v1/runs/{run_id}/stream-ticket", headers=headers
+            ).json()["ticket"]
+            sse_resp = client.get(
+                f"/v1/runs/{run_id}/events",
+                headers={"X-SSE-Ticket": ticket},
+            )
+            self.assertEqual(sse_resp.status_code, 200)
+            self.assertIn("event: run.failed", sse_resp.text)
+            self.assertNotIn(provider_key, sse_resp.text)
+
+            run_body = client.get(f"/v1/runs/{run_id}", headers=headers).json()
+            self.assertEqual(run_body["status"], "failed")
+            self.assertEqual(run_body["error_code"], "GATEWAY_UPSTREAM_REJECTED")
+
+            msgs = client.get(
+                f"/v1/conversations/{conv_id}/messages", headers=headers
+            ).json()["items"]
+            self.assertEqual([m["role"] for m in msgs], ["user"])
+
+        events = store.list_run_events(
+            user_id=settings.dev_user_id, run_id=run_id
+        )
+        assert events is not None
+        self.assertEqual(events[-1].event_type, "run.failed")
+        self.assertEqual(events[-1].payload["code"], "GATEWAY_UPSTREAM_REJECTED")
+        self.assertIn("message", events[-1].payload)
+        self.assertNotIn(provider_key, json.dumps([e.payload for e in events]))
+
+    def test_stream_drains_events_appended_when_run_becomes_terminal(self) -> None:
+        class _CompletionRaceStore(InMemoryStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self._injected = False
+
+            def list_run_events(
+                self, *, user_id, run_id, after_event_id=None
+            ):
+                snapshot = super().list_run_events(
+                    user_id=user_id,
+                    run_id=run_id,
+                    after_event_id=after_event_id,
+                )
+                if not self._injected:
+                    self._injected = True
+                    self.append_run_event(
+                        user_id=user_id,
+                        run_id=run_id,
+                        event_type="message.delta",
+                        payload={"text": "final delta"},
+                    )
+                    self.update_run(
+                        user_id=user_id,
+                        run_id=run_id,
+                        status="completed",
+                        provider="fake-gateway",
+                        model="fake-model-1",
+                        finished=True,
+                    )
+                    self.append_run_event(
+                        user_id=user_id,
+                        run_id=run_id,
+                        event_type="run.completed",
+                        payload={
+                            "run_id": run_id,
+                            "status": "completed",
+                            "provider": "fake-gateway",
+                            "model": "fake-model-1",
+                        },
+                    )
+                return snapshot
+
+        class _StalledStreamGateway:
+            async def stream_chat_reply(
+                self,
+                *,
+                messages,
+                mode,
+                request_id=None,
+                provider_key=None,
+            ):
+                await asyncio.Event().wait()
+                yield None
+
+        settings = self._make_settings(
+            dev_bearer_token="tok-race", nomask_api_key=None
+        )
+        store = _CompletionRaceStore()
+        app = create_app(
+            settings=settings,
+            store=store,
+            gateway=_StalledStreamGateway(),
+        )
+        headers = {"Authorization": "Bearer tok-race"}
+
+        with TestClient(app) as client:
+            conv_id = client.post(
+                "/v1/conversations",
+                json={"title": "Race", "default_mode": "discussion"},
+                headers=headers,
+            ).json()["id"]
+            start_resp = client.post(
+                f"/v1/conversations/{conv_id}/messages",
+                json={"content": "race stream", "stream": True},
+                headers=headers,
+            )
+            self.assertEqual(start_resp.status_code, 201)
+            run_id = start_resp.json()["run"]["id"]
+
+            ticket = client.post(
+                f"/v1/runs/{run_id}/stream-ticket", headers=headers
+            ).json()["ticket"]
+            sse_resp = client.get(
+                f"/v1/runs/{run_id}/events",
+                headers={"X-SSE-Ticket": ticket},
+            )
+            sse_text = sse_resp.text
+
+        self.assertEqual(sse_resp.status_code, 200)
+        self.assertIn('"text":"final delta"', sse_text)
+        self.assertIn("event: run.completed", sse_text)
+        self.assertLess(
+            sse_text.index('"text":"final delta"'),
+            sse_text.index("event: run.completed"),
+        )
+        self.assertIn("event: heartbeat", sse_text)
+
     def test_model_gateway_async_client_ignores_proxy_env(self) -> None:
         timings = load_timings(TIMINGS_FILE)
         settings = self._make_settings(nomask_api_key="test-nomask-key")

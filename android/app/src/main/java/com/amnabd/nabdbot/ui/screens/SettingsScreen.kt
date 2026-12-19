@@ -422,10 +422,10 @@ fun SettingsScreen(
                             testResult = null
                             scope.launch {
                                 val healthResult = NabdbotApi.health(url, token)
-                                val result = if (healthResult.isSuccess) {
-                                    NabdbotApi.listConversations(url, token)
+                                val result: Result<Unit> = if (healthResult.isSuccess) {
+                                    NabdbotApi.listConversations(url, token).map { }
                                 } else {
-                                    healthResult
+                                    healthResult.map { }
                                 }
                                 isTesting = false
                                 testResultIsError = result.isFailure
