@@ -408,6 +408,18 @@ class TestBackendSlice1API(unittest.TestCase):
             self.assertEqual(r_expired.status_code, 401)
             self.assertEqual(r_expired.json()["error"]["code"], "TICKET_EXPIRED")
 
+            # Exact boundary: now == expires_at is expired
+            boundary_ticket = client.post(
+                f"/v1/runs/{run_id}/stream-ticket", headers=headers
+            ).json()["ticket"]
+            clock.advance(30)
+            r_boundary = client.get(
+                f"/v1/runs/{run_id}/events",
+                headers={"X-SSE-Ticket": boundary_ticket},
+            )
+            self.assertEqual(r_boundary.status_code, 401)
+            self.assertEqual(r_boundary.json()["error"]["code"], "TICKET_EXPIRED")
+
             # Reconnect requires issuing a fresh ticket 3
             ticket3 = client.post(
                 f"/v1/runs/{run_id}/stream-ticket", headers=headers

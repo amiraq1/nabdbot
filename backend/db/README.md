@@ -16,6 +16,7 @@
 6. [`migrations/0006_audit_recovery.sql`](migrations/0006_audit_recovery.sql) — يُنفّذ ضمن معاملة تضبط `SET LOCAL ROLE nabdbot_owner` لتوسيع `audit_log` بسلسلة التجزئة SHA-256 (`prev_hash`، `entry_hash` بقيود regex سداسية عشرية، `sequence`) وربط `intent`/`outcome`/`unresolved` عبر `correlation_id`، وإضافة دالتي `record_audit_intent` و`record_audit_outcome` ومشاهد `security_invoker=true` لكشف التلاعب (`audit_log_chain_verification`) وقائمة الحالات غير المحسومة (`audit_unresolved_intents`)؛ وإنشاء جدول `run_events` (بـ `FORCE RLS` واحتفاظ `7` أيام)، وجدول `outbox` (بـ `FORCE RLS` وFK مركب مع `agent_runs` ودالتي `claim_outbox` بـ `FOR UPDATE SKIP LOCKED` و`complete_outbox` حصرياً لـ `nabdbot_worker`)، وجدول `deleted_accounts_tombstone` الخالي من PII (`user_id_hash`, `deleted_at`, `purge_after`)، ودوال التطهير الإدارية المحمية بحراس صريحين (`purge_run_events` بحد أدنى `7` أيام، `purge_audit_log` بحد أدنى `180` يوماً حصرياً لـ `nabdbot_admin` مع `p_confirm = true`)، ودالة `delete_user_account` لحذف بيانات المستخدم تتابعياً وإدراج الـ tombstone في معاملة واحدة بصورة متكررة الآمنة (`idempotent`).
 7. [`migrations/0007_audit_hardening.sql`](migrations/0007_audit_hardening.sql) — يُنفّذ ضمن معاملة تضبط `SET LOCAL ROLE nabdbot_owner` لإغلاق ثغرات التدقيق المضاد: سحب `INSERT` المباشر على `audit_log` (وتقدم `audit_log_id_seq`) من `nabdbot_app` و`nabdbot_worker` و`nabdbot_audit` و`nabdbot_admin` وتحويل `record_audit_intent`/`record_audit_outcome` إلى `SECURITY DEFINER` مملوكة لـ `nabdbot_owner` مع تثبيت `search_path` والتحقق الصارم من `app.current_user_id` (`H1`)؛ وإضافة جدول `audit_checkpoints` بـ `FORCE RLS` وتحديث `purge_audit_log` لكتابة نقطة ارتكاز قبل الحذف وتحديث `audit_log_chain_verification` لكشف السلاسل المقتطعة (`truncated_chain`) عند `sequence > 1` بلا نقطة ارتكاز مطابقة (`H2`)؛ وسحب `DELETE` المباشر على `users` من `nabdbot_app` لحصر الحذف في `delete_user_account` (`M1`)؛ وتعمية سجلات التدقيق المحتفظ بها عند حذف الحساب (`user_id = NULL`، `anonymized = true`، `chain_id` عشوائي معزول لكل حساب محذوف، تنظيف مفاتيح PII من `metadata` عبر `scrub_audit_metadata`، وإعادة ربط سلسلة التجزئة انطلاقاً من نقطة الارتكاز أو الصفر على الحقول المعماة لتبقى السلسلة قابلة للتحقق) (`M2`)؛ وإضافة مشغّل حالة `outbox` لمنع إعادة إحياء `delivered`/`failed` إلى `pending` وإلزام `complete_outbox` بمطابقة `lease_owner`/`lease_token` وصلاحية الإيجار (`M3`).
 8. [`migrations/0008_outbox_hardening.sql`](migrations/0008_outbox_hardening.sql) — يُنفّذ ضمن معاملة تضبط `SET LOCAL ROLE nabdbot_owner` لإغلاق تجاوز الوصول المباشر لجدول `outbox`: سحب `UPDATE` و`DELETE` المباشرين على `public.outbox` من `PUBLIC` و`nabdbot_app` و`nabdbot_worker` و`nabdbot_audit` و`nabdbot_admin` مع الإبقاء على `SELECT`/`INSERT` حسب الحاجة تحت `FORCE RLS`، وتحويل `claim_outbox` و`complete_outbox` إلى `SECURITY DEFINER` مملوكة لـ `nabdbot_owner` مع تثبيت `search_path = pg_catalog, public`، وحصر `EXECUTE` في `nabdbot_worker` فقط مع التحقق الصريح من عضوية `session_user` في `nabdbot_worker`.
+9. [`migrations/0009_approval_state_machine.sql`](migrations/0009_approval_state_machine.sql) ? Phase 1 (SEC-02, FINDING-02): removes all runtime DML on `approvals`, adds the trigger-enforced state machine and `SECURITY DEFINER` lifecycle functions (see "Approval lifecycle" below). ????? ???? ???? ?????????: ?? `INSERT`/`UPDATE`/`DELETE` ?????? ???????.
 
 توثّق [`queries/auth_rotation.sql`](queries/auth_rotation.sql) أنماط المعاملات القياسية لـ `OIDC` والتدوير الذري لرموز التحديث (`SELECT ... FOR UPDATE`) وكشف إعادة الاستخدام وإبطال العائلة.
 
@@ -75,3 +76,49 @@
 ```
 
 عند ضبط `NABDBOT_STRICT_DB_TESTS=1` (كما في CI)، يفشل التشغيل صراحةً (`exit 1` / `pytest.fail`) بدلاً من التخطي إذا كان `docker` أو `pytest` أو `psycopg` أو أي من متغيرات `NABDBOT_TEST_*_DSN` المطلوبة مفقوداً.
+
+## Approval lifecycle (migration 0009)
+
+State machine (enforced by triggers for every role, including the owner):
+
+```
+pending  -> approved | rejected | expired
+approved -> consumed | expired
+rejected, expired, consumed are terminal
+```
+
+Runtime roles hold only `SELECT` on `public.approvals` (still under `FORCE ROW LEVEL SECURITY`). Rows are created pending-only by trigger. All transitions go through `SECURITY DEFINER` functions owned by `nabdbot_owner` with `search_path = pg_catalog, public, pg_temp`, schema-qualified references, no dynamic SQL, `REVOKE ALL ... FROM PUBLIC`, and an explicit `app.current_user_id` requirement (error `42501` when missing). The owner role stays bound by FORCE RLS, so the functions cannot cross users.
+
+| Function | EXECUTE granted to | Effect |
+|---|---|---|
+| `request_approval(...)` | `nabdbot_worker` | Creates a PENDING card with a 300 s TTL after validating run ownership/mode and the tool registry entry |
+| `decide_approval(id, decision, action_hash)` | `nabdbot_app` | Approve/reject a pending, unexpired card whose hash matches |
+| `consume_approval(id, hash, run, step, tool, schema_version, connector, destination, payload, idempotency_key)` | `nabdbot_worker` | Exactly-once execution authorization for an `approved`, unexpired card; every binding is compared with the stored immutable values, and tool policy is revalidated at consumption time (tool enabled, still `requires_approval`, `'execute' = ANY(allowed_modes)`, schema version unchanged, run still live) |
+| `expire_approvals()` | `nabdbot_worker` | Moves only `pending`/`approved` cards whose `expires_at` has already passed to `expired` |
+
+| Role | approvals table | request | decide | consume/expire |
+|---|---|---|---|---|
+| `nabdbot_app` | SELECT | no | yes | no |
+| `nabdbot_worker` | SELECT | yes | no | yes |
+| `nabdbot_audit`, `nabdbot_admin` | none | no | no | no |
+| `nabdbot_owner` (migration/definer owner) | owner | n/a | n/a | n/a |
+
+### Worker permissions (explicitly approved scope)
+
+`nabdbot_worker` MAY:
+- `request_approval`: create **pending** approval cards only (never any other status).
+- `consume_approval`: consume **approved, unexpired** cards only, exactly once.
+- `expire_approvals`: expire cards whose expiration time has already passed.
+- `SELECT` its own user's approvals (RLS).
+
+`nabdbot_worker` MUST NOT, and the database enforces that it cannot:
+- execute `decide_approval` (no approving or rejecting, so no self-approval);
+- `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` `public.approvals` directly;
+- resurrect a terminal approval or perform any transition outside the state machine above;
+- hold any additional administrative privilege (no ownership, `SUPERUSER`, `BYPASSRLS`, or access to `tools` writes).
+
+All of this sits behind the existing `FORCE ROW LEVEL SECURITY` and `SECURITY DEFINER` restrictions. These are verified with real login roles in `backend/tests/db/test_approval_state_machine.py`.
+
+Outcome codes returned by `consume_approval`: `consumed`, `already_consumed`, `not_found`, `not_approved`, `rejected`, `expired`, `action_hash_mismatch`, `binding_mismatch`, `tool_not_permitted`, `run_not_eligible`. A rejected request never changes the card, except lazy expiry.
+
+Limitations: the database compares the hash and bindings supplied by the worker with the stored ones; computing the canonical-JSON `action_hash` over the real tool arguments remains the Worker's responsibility (Worker is not implemented yet). Quota functions (`reserve_model_quota`, `settle_model_quota`) and audit functions keep their 0005-0008 grants until their dedicated phases.

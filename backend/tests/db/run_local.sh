@@ -10,6 +10,7 @@ TEST_FILES=(
     "${TEST_DIR}/test_auth_sessions.py"
     "${TEST_DIR}/test_approvals_gateway.py"
     "${TEST_DIR}/test_audit_recovery.py"
+    "${TEST_DIR}/test_approval_state_machine.py"
 )
 
 PG_IMAGE="${NABDBOT_PG_IMAGE:-postgres:16-alpine}"
