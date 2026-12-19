@@ -392,7 +392,7 @@ class InMemoryStore:
                     "TICKET_INVALID_OR_REUSED",
                     "SSE ticket has already been consumed.",
                 )
-            if now > ticket.expires_at:
+            if now >= ticket.expires_at:
                 del self._sse_tickets[ticket_hash]
                 raise SSETicketError(
                     "TICKET_EXPIRED",
@@ -416,7 +416,7 @@ class InMemoryStore:
         expired = [
             key
             for key, record in self._sse_tickets.items()
-            if now > record.expires_at or record.consumed
+            if now >= record.expires_at or record.consumed
         ]
         for key in expired:
             del self._sse_tickets[key]
