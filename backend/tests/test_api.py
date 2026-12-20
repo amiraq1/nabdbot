@@ -1049,6 +1049,42 @@ class TestBackendSlice1API(unittest.TestCase):
         )
         self.assertIn("event: heartbeat", sse_text)
 
+    def test_stream_nomask_eof_without_done_raises_invalid_response(self) -> None:
+        timings = load_timings(TIMINGS_FILE)
+        settings = self._make_settings(nomask_api_key="test-nomask-key")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=(
+                    'data: {"model":"solar-mini-4-5",'
+                    '"choices":[{"delta":{"content":"Hel"}}]}\n\n'
+                ).encode(),
+                headers={"Content-Type": "text/event-stream"},
+            )
+
+        gw = ModelGateway(
+            settings,
+            timings,
+            transport=httpx.MockTransport(handler),
+        )
+
+        async def collect():
+            items: list[object] = []
+            with self.assertRaises(GatewayError) as ctx:
+                async for item in gw.stream_chat_reply(
+                    messages=[{"role": "user", "content": "hi"}],
+                    mode="discussion",
+                ):
+                    items.append(item)
+            return items, ctx.exception
+
+        items, error = asyncio.run(collect())
+        self.assertEqual(len(items), 1)
+        self.assertEqual(getattr(items[0], "text", None), "Hel")
+        self.assertFalse(any(isinstance(i, GatewayResult) for i in items))
+        self.assertEqual(error.code, "GATEWAY_INVALID_RESPONSE")
+
     def test_model_gateway_async_client_ignores_proxy_env(self) -> None:
         timings = load_timings(TIMINGS_FILE)
         settings = self._make_settings(nomask_api_key="test-nomask-key")

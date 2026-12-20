@@ -344,6 +344,7 @@ class ModelGateway:
                             content_parts: list[str] = []
                             usage: dict[str, int] = {}
                             model_name: str | None = None
+                            saw_done = False
                             async for line in response.aiter_lines():
                                 if not line or not line.startswith("data:"):
                                     continue
@@ -351,6 +352,7 @@ class ModelGateway:
                                 if not raw:
                                     continue
                                 if raw == "[DONE]":
+                                    saw_done = True
                                     break
                                 try:
                                     data = json.loads(raw)
@@ -394,6 +396,13 @@ class ModelGateway:
                                     emitted = True
                                     content_parts.append(text)
                                     yield GatewayStreamDelta(text=text)
+                            if not saw_done:
+                                raise GatewayError(
+                                    "GATEWAY_INVALID_RESPONSE",
+                                    "Upstream NoMask stream ended before [DONE].",
+                                    status_code=502,
+                                    retryable=False,
+                                )
                             yield GatewayResult(
                                 content="".join(content_parts),
                                 provider=NOMASK_PROVIDER,
