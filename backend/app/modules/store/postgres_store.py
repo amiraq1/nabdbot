@@ -790,3 +790,58 @@ class PostgresStore:
             }
             for r in rows
         ]
+
+    def decide_approval_and_enqueue(
+        self,
+        *,
+        user_id: str,
+        approval_id: str,
+        decision: str,
+        action_hash: str,
+    ) -> dict[str, Any]:
+        """Commit the decision and its execution event atomically under the user's RLS context."""
+        from psycopg.types.json import Jsonb
+
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                SELECT approval_id, status, decided_at, outcome
+                FROM public.decide_approval(%s, %s, %s)
+                """,
+                (approval_id, decision, action_hash),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("decide_approval returned no result")
+
+            result = {
+                "approval_id": str(row[0]) if row[0] is not None else None,
+                "status": row[1],
+                "decided_at": row[2],
+                "outcome": row[3],
+                "outbox_id": None,
+            }
+            if row[3] == "decided" and row[1] == "approved":
+                approval = conn.execute(
+                    """
+                    SELECT run_id
+                    FROM public.approvals
+                    WHERE id = %s AND user_id = %s AND status = 'approved'
+                    """,
+                    (approval_id, user_id),
+                ).fetchone()
+                if approval is None:
+                    raise RuntimeError("approved row disappeared in decision transaction")
+                queued = conn.execute(
+                    """
+                    INSERT INTO public.outbox (user_id, run_id, topic, payload)
+                    VALUES (%s, %s, 'approval.execution.requested', %s)
+                    RETURNING id
+                    """,
+                    (
+                        user_id,
+                        approval[0],
+                        Jsonb({"approval_id": str(approval_id), "event_version": 1}),
+                    ),
+                ).fetchone()
+                result["outbox_id"] = int(queued[0])
+        return result

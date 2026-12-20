@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import threading
+import time
 from typing import Any
 import uuid
 
@@ -28,6 +29,10 @@ from app.core.tokens import issue_access_token, verify_access_token
 from app.main import create_app
 from app.modules.gateway.client import GatewayResult, GatewayStreamDelta
 from app.modules.store.postgres_store import PostgresStore
+from worker.action_hash import compute_action_hash
+from worker.config import WorkerSettings
+from worker.runtime import ApprovalExecutor, ToolExecutionResult, ToolRegistry, WorkerRuntime
+from worker.store import PostgresWorkerStore
 
 
 REDIRECT_URI = "com.nabdbot.app:/oauth2redirect"
@@ -115,6 +120,7 @@ class ApiContext:
     owner_dsn: str
     user_ids: list[str] = field(default_factory=list)
     challenge_hashes: list[str] = field(default_factory=list)
+    tool_names: list[str] = field(default_factory=list)
 
     def create_user(self, label: str) -> dict[str, str]:
         suffix = uuid.uuid4().hex
@@ -150,6 +156,8 @@ class ApiContext:
                         "SELECT set_config('app.current_user_id', %s, true)", (user_id,)
                     )
                     conn.execute("DELETE FROM public.users WHERE id = %s", (user_id,))
+                for tool_name in self.tool_names:
+                    conn.execute("DELETE FROM public.tools WHERE name = %s", (tool_name,))
                 for state_hash in self.challenge_hashes:
                     conn.execute(
                         "SELECT set_config('app.oidc_state_hash', %s, true)", (state_hash,)
@@ -199,6 +207,393 @@ def _create_conversation(ctx: ApiContext, user: dict[str, str]) -> dict[str, Any
     )
     assert response.status_code == 201, response.text
     return response.json()
+
+
+def _create_pending_approval(
+    ctx: ApiContext, user: dict[str, str], *, expires_in_seconds: float = 300
+) -> dict[str, Any]:
+    from psycopg.types.json import Jsonb
+
+    conversation = _create_conversation(ctx, user)
+    run = ctx.store.create_run(
+        user_id=user["user_id"], conversation_id=conversation["id"], mode="execute"
+    )
+    assert run is not None
+    approval_id = uuid.uuid4()
+    tool_name = f"runtime_test_{uuid.uuid4().hex}"
+    idempotency_key = f"worker-test-{uuid.uuid4().hex}"
+    payload = {"target": "approved fixture"}
+    action_hash = compute_action_hash(
+        user_id=user["user_id"],
+        run_id=run.id,
+        step_id=None,
+        tool_name=tool_name,
+        tool_schema_version=1,
+        connector_account_id=None,
+        destination=None,
+        normalized_arguments=payload,
+        idempotency_key=idempotency_key,
+    )
+    with psycopg.connect(ctx.owner_dsn) as conn, conn.transaction():
+        conn.execute("SET LOCAL ROLE nabdbot_owner")
+        conn.execute(
+            "SELECT set_config('app.current_user_id', %s, true)", (user["user_id"],)
+        )
+        conn.execute(
+            """
+            INSERT INTO public.tools (name, min_scope, allowed_modes, requires_approval, is_enabled, schema_version)
+            VALUES (%s, 'P0', ARRAY['execute']::TEXT[], true, true, 1)
+            """,
+            (tool_name,),
+        )
+        conn.execute(
+            """
+            INSERT INTO public.approvals (
+                id, run_id, step_id, user_id, tool_name, tool_schema_version,
+                action_hash, idempotency_key, approved_payload_snapshot, summary_json,
+                status, expires_at
+            )
+            VALUES (
+                %s, %s, NULL, %s, %s, 1, %s, %s, %s, %s,
+                'pending', now() + (%s * INTERVAL '1 second')
+            )
+            """,
+            (
+                approval_id,
+                run.id,
+                user["user_id"],
+                tool_name,
+                action_hash,
+                idempotency_key,
+                Jsonb(payload),
+                Jsonb({"label": "integration test"}),
+                expires_in_seconds,
+            ),
+        )
+    ctx.tool_names.append(tool_name)
+    return {
+        "id": str(approval_id),
+        "run_id": str(run.id),
+        "tool_name": tool_name,
+        "action_hash": action_hash,
+        "payload": payload,
+        "user": user,
+    }
+
+
+class _RecordingWorkerTool:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def execute(self, **kwargs: Any) -> ToolExecutionResult:
+        self.calls.append(kwargs)
+        return ToolExecutionResult()
+
+
+class _TerminalizingWorkerTool(_RecordingWorkerTool):
+    def __init__(self, *, owner_dsn: str, user_id: str, run_id: str) -> None:
+        super().__init__()
+        self.owner_dsn = owner_dsn
+        self.user_id = user_id
+        self.run_id = run_id
+
+    async def execute(self, **kwargs: Any) -> ToolExecutionResult:
+        self.calls.append(kwargs)
+        with psycopg.connect(self.owner_dsn) as conn, conn.transaction():
+            conn.execute("SET LOCAL ROLE nabdbot_owner")
+            conn.execute(
+                "SELECT set_config('app.current_user_id', %s, true)", (self.user_id,)
+            )
+            conn.execute(
+                "UPDATE public.agent_runs SET status = 'completed', finished_at = now() "
+                "WHERE id = %s",
+                (self.run_id,),
+            )
+        return ToolExecutionResult()
+
+
+def _worker_runtime(ctx: ApiContext, tool_name: str, handler: _RecordingWorkerTool) -> WorkerRuntime:
+    settings = WorkerSettings(
+        database_url=_dsn("NABDBOT_TEST_WORKER_DSN"),
+        worker_id=f"api-test-{uuid.uuid4().hex}",
+        app_env="test",
+    )
+    store = PostgresWorkerStore(settings)
+    store.verify_runtime_role()
+    tools = ToolRegistry()
+    tools.register(tool_name, 1, handler)
+    return WorkerRuntime(store, ApprovalExecutor(store, tools), batch_size=10)
+
+
+def _approval_state(ctx: ApiContext, approval: dict[str, Any]) -> dict[str, Any]:
+    with psycopg.connect(ctx.owner_dsn) as conn, conn.transaction():
+        conn.execute("SET LOCAL ROLE nabdbot_owner")
+        conn.execute(
+            "SELECT set_config('app.current_user_id', %s, true)",
+            (approval["user"]["user_id"],),
+        )
+        row = conn.execute(
+            """
+            SELECT a.status, r.status, r.error_code
+            FROM public.approvals AS a
+            JOIN public.agent_runs AS r ON r.id = a.run_id AND r.user_id = a.user_id
+            WHERE a.id = %s AND a.user_id = %s
+            """,
+            (approval["id"], approval["user"]["user_id"]),
+        ).fetchone()
+        outbox = conn.execute(
+            "SELECT status FROM public.outbox WHERE run_id = %s AND user_id = %s ORDER BY id",
+            (approval["run_id"], approval["user"]["user_id"]),
+        ).fetchall()
+        audit = conn.execute(
+            "SELECT phase, outcome FROM public.audit_log WHERE run_id = %s AND user_id = %s ORDER BY sequence",
+            (approval["run_id"], approval["user"]["user_id"]),
+        ).fetchall()
+    return {"approval": row[0], "run": row[1], "error": row[2], "outbox": outbox, "audit": audit}
+
+
+def _wait_for_approval_expiry(ctx: ApiContext, approval: dict[str, Any]) -> None:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        with psycopg.connect(ctx.owner_dsn) as conn, conn.transaction():
+            conn.execute("SET LOCAL ROLE nabdbot_owner")
+            conn.execute(
+                "SELECT set_config('app.current_user_id', %s, true)",
+                (approval["user"]["user_id"],),
+            )
+            row = conn.execute(
+                "SELECT expires_at <= clock_timestamp() FROM public.approvals "
+                "WHERE id = %s AND user_id = %s",
+                (approval["id"], approval["user"]["user_id"]),
+            ).fetchone()
+        assert row is not None, "approval disappeared while waiting for expiry"
+        if row[0]:
+            return
+        time.sleep(0.05)
+    raise AssertionError("approval did not expire before the polling deadline")
+
+
+def _install_audit_intent_failure(ctx: ApiContext) -> tuple[str, str]:
+    suffix = uuid.uuid4().hex
+    function_name = f"test_fail_worker_intent_{suffix}"
+    trigger_name = f"test_fail_worker_intent_trigger_{suffix}"
+    with psycopg.connect(ctx.owner_dsn) as conn, conn.transaction():
+        conn.execute("SET LOCAL ROLE nabdbot_owner")
+        conn.execute(
+            f"""
+            CREATE FUNCTION public.{function_name}() RETURNS trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.actor_type = 'worker' AND NEW.phase = 'intent'
+                   AND NEW.action = 'approval.execute' THEN
+                    RAISE EXCEPTION 'injected audit intent failure';
+                END IF;
+                RETURN NEW;
+            END;
+            $$
+            """
+        )
+        conn.execute(
+            f"CREATE TRIGGER {trigger_name} BEFORE INSERT ON public.audit_log "
+            f"FOR EACH ROW EXECUTE FUNCTION public.{function_name}()"
+        )
+    return function_name, trigger_name
+
+
+def _drop_test_trigger(ctx: ApiContext, table: str, function_name: str, trigger_name: str) -> None:
+    if table not in {"audit_log", "outbox"}:
+        raise ValueError("invalid test trigger table")
+    with psycopg.connect(ctx.owner_dsn) as conn, conn.transaction():
+        conn.execute("SET LOCAL ROLE nabdbot_owner")
+        conn.execute(f"DROP TRIGGER IF EXISTS {trigger_name} ON public.{table}")
+        conn.execute(f"DROP FUNCTION IF EXISTS public.{function_name}()")
+
+
+def _install_outbox_enqueue_failure(ctx: ApiContext) -> tuple[str, str]:
+    suffix = uuid.uuid4().hex
+    function_name = f"test_fail_outbox_enqueue_{suffix}"
+    trigger_name = f"test_fail_outbox_enqueue_trigger_{suffix}"
+    with psycopg.connect(ctx.owner_dsn) as conn, conn.transaction():
+        conn.execute("SET LOCAL ROLE nabdbot_owner")
+        conn.execute(
+            f"""
+            CREATE FUNCTION public.{function_name}() RETURNS trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.topic = 'approval.execution.requested' THEN
+                    RAISE EXCEPTION 'injected outbox enqueue failure';
+                END IF;
+                RETURN NEW;
+            END;
+            $$
+            """
+        )
+        conn.execute(
+            f"CREATE TRIGGER {trigger_name} BEFORE INSERT ON public.outbox "
+            f"FOR EACH ROW EXECUTE FUNCTION public.{function_name}()"
+        )
+    return function_name, trigger_name
+
+
+def test_postgres_approval_decision_executes_once_and_duplicate_event_deduplicates(
+    pg_api: ApiContext,
+) -> None:
+    ctx = pg_api
+    user = ctx.create_user("worker-execution")
+    approval = _create_pending_approval(ctx, user)
+
+    mismatch = ctx.client.post(
+        f"/v1/approvals/{approval['id']}/decision",
+        headers=ctx.headers(user),
+        json={"decision": "approve", "action_hash": "0" * 64},
+    )
+    assert mismatch.status_code == 409
+    assert mismatch.json()["error"]["code"] == "APPROVAL_ACTION_HASH_MISMATCH"
+
+    decision = ctx.client.post(
+        f"/v1/approvals/{approval['id']}/decision",
+        headers=ctx.headers(user),
+        json={"decision": "approve", "action_hash": approval["action_hash"]},
+    )
+    assert decision.status_code == 200, decision.text
+    assert decision.json()["queued"] is True
+    assert decision.json()["status"] == "approved"
+
+    handler = _RecordingWorkerTool()
+    runtime = _worker_runtime(ctx, approval["tool_name"], handler)
+    assert asyncio.run(runtime.run_once()) == 1
+    assert len(handler.calls) == 1
+    state = _approval_state(ctx, approval)
+    assert state["approval"] == "consumed"
+    assert state["run"] == "completed"
+    assert state["outbox"] == [("delivered",)]
+    assert state["audit"] == [("intent", "pending"), ("outcome", "success")]
+
+    from psycopg.types.json import Jsonb
+
+    with psycopg.connect(ctx.owner_dsn) as conn, conn.transaction():
+        conn.execute("SET LOCAL ROLE nabdbot_owner")
+        conn.execute(
+            "SELECT set_config('app.current_user_id', %s, true)", (user["user_id"],)
+        )
+        conn.execute(
+            """
+            INSERT INTO public.outbox (user_id, run_id, topic, payload)
+            VALUES (%s, %s, 'approval.execution.requested', %s)
+            """,
+            (
+                user["user_id"],
+                approval["run_id"],
+                Jsonb({"approval_id": approval["id"], "event_version": 1}),
+            ),
+        )
+    assert asyncio.run(runtime.run_once()) == 1
+    assert len(handler.calls) == 1
+    state = _approval_state(ctx, approval)
+    assert state["outbox"] == [("delivered",), ("delivered",)]
+    assert state["audit"] == [("intent", "pending"), ("outcome", "success")]
+
+
+def test_postgres_worker_does_not_record_success_when_run_finalization_is_rejected(
+    pg_api: ApiContext,
+) -> None:
+    ctx = pg_api
+    user = ctx.create_user("worker-finalize-conflict")
+    approval = _create_pending_approval(ctx, user)
+    decision = ctx.client.post(
+        f"/v1/approvals/{approval['id']}/decision",
+        headers=ctx.headers(user),
+        json={"decision": "approve", "action_hash": approval["action_hash"]},
+    )
+    assert decision.status_code == 200, decision.text
+
+    handler = _TerminalizingWorkerTool(
+        owner_dsn=ctx.owner_dsn,
+        user_id=user["user_id"],
+        run_id=approval["run_id"],
+    )
+    runtime = _worker_runtime(ctx, approval["tool_name"], handler)
+    assert asyncio.run(runtime.run_once()) == 1
+    assert len(handler.calls) == 1
+
+    state = _approval_state(ctx, approval)
+    assert state["approval"] == "consumed"
+    assert state["run"] == "completed"
+    assert state["outbox"] == [("failed",)]
+    assert state["audit"] == [("intent", "pending"), ("unresolved", "unresolved")]
+
+
+def test_postgres_worker_rejects_approval_expired_before_consumption(pg_api: ApiContext) -> None:
+    ctx = pg_api
+    user = ctx.create_user("worker-expiry")
+    approval = _create_pending_approval(ctx, user, expires_in_seconds=2)
+    decision = ctx.client.post(
+        f"/v1/approvals/{approval['id']}/decision",
+        headers=ctx.headers(user),
+        json={"decision": "approve", "action_hash": approval["action_hash"]},
+    )
+    assert decision.status_code == 200, decision.text
+    _wait_for_approval_expiry(ctx, approval)
+
+    handler = _RecordingWorkerTool()
+    runtime = _worker_runtime(ctx, approval["tool_name"], handler)
+    assert asyncio.run(runtime.run_once()) == 1
+    assert handler.calls == []
+    state = _approval_state(ctx, approval)
+    assert state["approval"] == "expired"
+    assert state["run"] == "failed"
+    assert state["error"] == "APPROVAL_EXPIRED"
+    assert state["outbox"] == [("delivered",)]
+    assert state["audit"] == []
+
+
+def test_postgres_audit_intent_failure_rolls_back_approval_consumption(pg_api: ApiContext) -> None:
+    ctx = pg_api
+    user = ctx.create_user("worker-audit-rollback")
+    approval = _create_pending_approval(ctx, user)
+    decision = ctx.client.post(
+        f"/v1/approvals/{approval['id']}/decision",
+        headers=ctx.headers(user),
+        json={"decision": "approve", "action_hash": approval["action_hash"]},
+    )
+    assert decision.status_code == 200, decision.text
+    function_name, trigger_name = _install_audit_intent_failure(ctx)
+    try:
+        handler = _RecordingWorkerTool()
+        runtime = _worker_runtime(ctx, approval["tool_name"], handler)
+        assert asyncio.run(runtime.run_once()) == 1
+        assert handler.calls == []
+    finally:
+        _drop_test_trigger(ctx, "audit_log", function_name, trigger_name)
+
+    state = _approval_state(ctx, approval)
+    assert state["approval"] == "approved"
+    assert state["run"] == "queued"
+    assert state["outbox"] == [("pending",)]
+    assert state["audit"] == []
+
+
+def test_postgres_approval_decision_and_outbox_enqueue_roll_back_together(
+    pg_api: ApiContext,
+) -> None:
+    ctx = pg_api
+    user = ctx.create_user("approval-enqueue-rollback")
+    approval = _create_pending_approval(ctx, user)
+    function_name, trigger_name = _install_outbox_enqueue_failure(ctx)
+    try:
+        with pytest.raises(psycopg.Error, match="injected outbox enqueue failure"):
+            ctx.store.decide_approval_and_enqueue(
+                user_id=user["user_id"],
+                approval_id=approval["id"],
+                decision="approve",
+                action_hash=approval["action_hash"],
+            )
+    finally:
+        _drop_test_trigger(ctx, "outbox", function_name, trigger_name)
+
+    state = _approval_state(ctx, approval)
+    assert state["approval"] == "pending"
+    assert state["outbox"] == []
 
 
 def test_postgres_http_tenant_isolation_sse_retry_and_cancellation(pg_api: ApiContext) -> None:
