@@ -1,0 +1,2 @@
+# Historical synthetic fixture false positive; the current fixture uses a neutral value.
+4f6d08fb2f7794339e2408d2e1386394b721b521:worker/tests/test_worker_runtime.py:generic-api-key:57

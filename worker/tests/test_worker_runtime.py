@@ -54,7 +54,7 @@ def _approval(*, action_hash: str | None = None, status: str = "approved") -> Ap
     run_id = "22222222-2222-4222-8222-222222222222"
     approval_id = "33333333-3333-4333-8333-333333333333"
     payload = {"note": "not persisted from tool output"}
-    key = "idempotency-key-123"
+    key = "fixture-idem-123"
     computed = compute_action_hash(
         user_id=user_id,
         run_id=run_id,

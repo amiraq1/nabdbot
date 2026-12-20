@@ -86,7 +86,9 @@ jobs:
           docker run --rm \
             -v "${{ github.workspace }}:/repo:ro" \
             ghcr.io/gitleaks/gitleaks:v8.21.2 \
-            detect --source=/repo --redact --verbose --exit-code 1
+            detect --source=/repo \
+              --gitleaks-ignore-path=/repo/config/.gitleaksignore \
+              --redact --verbose --exit-code 1
 
   semgrep:
     name: SAST Scan (Semgrep)
