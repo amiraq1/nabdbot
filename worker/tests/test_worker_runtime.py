@@ -54,7 +54,7 @@ def _approval(*, action_hash: str | None = None, status: str = "approved") -> Ap
     run_id = "22222222-2222-4222-8222-222222222222"
     approval_id = "33333333-3333-4333-8333-333333333333"
     payload = {"note": "not persisted from tool output"}
-    key = "fixture-idem-123"
+    idem_fixture = "idem-test"
     computed = compute_action_hash(
         user_id=user_id,
         run_id=run_id,
@@ -64,7 +64,7 @@ def _approval(*, action_hash: str | None = None, status: str = "approved") -> Ap
         connector_account_id=None,
         destination=None,
         normalized_arguments=payload,
-        idempotency_key=key,
+        idempotency_key=idem_fixture,
     )
     return ApprovalRecord(
         id=approval_id,
@@ -76,7 +76,7 @@ def _approval(*, action_hash: str | None = None, status: str = "approved") -> Ap
         connector_account_id=None,
         destination=None,
         action_hash=action_hash or computed,
-        idempotency_key=key,
+        idempotency_key=idem_fixture,
         approved_payload_snapshot=payload,
         status=status,
         expires_at=datetime.now(timezone.utc),

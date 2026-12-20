@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 from typing import Any, Iterator
 import uuid
 
@@ -867,8 +868,17 @@ def test_concurrent_quota_race_never_exceeds_limit(
     user_a = seeded_gateway_tenants["a"]
     app_dsn = _get_dsn("NABDBOT_TEST_APP_DSN")
 
-    # Seed minute window at 49/50 used (only 1 slot remaining, like TC-SEC-44) and day window at 49/1000.
-    now = datetime.now(timezone.utc)
+    # reserve_model_quota uses transaction-start now(); keep all worker transactions
+    # away from minute rollover so the race exercises one shared quota bucket.
+    while True:
+        now = datetime.now(timezone.utc)
+        seconds_into_minute = now.second + now.microsecond / 1_000_000
+        if 10 <= seconds_into_minute < 45:
+            break
+        wait_seconds = 10 - seconds_into_minute if seconds_into_minute < 10 else 70 - seconds_into_minute
+        time.sleep(wait_seconds)
+
+    # Seed minute window at 49/50 used (one slot remaining) and day window at 49/1000.
     min_start = now.replace(second=0, microsecond=0)
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
