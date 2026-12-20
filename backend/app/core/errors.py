@@ -19,6 +19,7 @@ class APIError(Exception):
         message: str,
         retryable: bool = False,
         details: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -26,6 +27,7 @@ class APIError(Exception):
         self.message = message
         self.retryable = retryable
         self.details = details or {}
+        self.headers = headers or {}
 
 
 def error_response(
@@ -36,6 +38,7 @@ def error_response(
     message: str,
     retryable: bool = False,
     details: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     request_id = getattr(request.state, "request_id", None) or "req_unknown"
     return JSONResponse(
@@ -49,4 +52,5 @@ def error_response(
                 "details": details or {},
             }
         },
+        headers=headers,
     )

@@ -1,5 +1,7 @@
 """Pure-stdlib egress and SSRF protection package (SEC-03 / PR-4)."""
 
+from .client import SafeEgressClient, SafeEgressError, SafeEgressResponse
+
 from .policy import (
     ALLOWED_CONTENT_ENCODINGS,
     ALLOWED_CONTENT_TYPES,
@@ -36,6 +38,9 @@ from .policy import (
 )
 
 __all__ = [
+    "SafeEgressClient",
+    "SafeEgressError",
+    "SafeEgressResponse",
     "ALLOWED_CONTENT_ENCODINGS",
     "ALLOWED_CONTENT_TYPES",
     "ALLOWED_PORTS",
