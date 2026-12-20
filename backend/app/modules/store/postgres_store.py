@@ -12,6 +12,7 @@ import uuid
 from app.core.config import Settings, validate_production_postgres_dsn
 from .memory_store import (
     ConversationRecord,
+    MemoryRecord,
     MessageRecord,
     RunEventRecord,
     RunRecord,
@@ -26,6 +27,10 @@ class PostgresConfigurationError(RuntimeError):
 
 class OIDCChallengeError(ValueError):
     """An OIDC challenge could not be created or consumed."""
+
+
+class DeletedOIDCIdentityError(ValueError):
+    """An OIDC provider identity belongs to an account that was deleted."""
 
 
 class SessionLimitError(ValueError):
@@ -123,9 +128,11 @@ class PostgresStore:
         with self._transaction(user_id=user_id) as conn:
             row = conn.execute(
                 """
-                SELECT 1 FROM public.sessions
-                WHERE id = %s AND user_id = %s AND revoked_at IS NULL
-                  AND absolute_expires_at > now()
+                SELECT 1
+                FROM public.sessions AS s
+                JOIN public.users AS u ON u.id = s.user_id
+                WHERE s.id = %s AND s.user_id = %s AND s.revoked_at IS NULL
+                  AND s.absolute_expires_at > now() AND u.status = 'active'
                 """,
                 (session_id, user_id),
             ).fetchone()
@@ -556,6 +563,12 @@ class PostgresStore:
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                 ("google:" + provider_subject,),
             )
+            tombstoned = conn.execute(
+                "SELECT public.is_deleted_oidc_identity('google', %s)",
+                (provider_subject,),
+            ).fetchone()
+            if tombstoned and tombstoned[0]:
+                raise DeletedOIDCIdentityError("OIDC identity belongs to a deleted account")
             conn.execute("SELECT set_config('app.oidc_provider', 'google', true)")
             conn.execute(
                 "SELECT set_config('app.oidc_provider_subject', %s, true)",
@@ -770,26 +783,91 @@ class PostgresStore:
             ).fetchone()
         return {"settled": row[0], "minute_tokens_used": row[1], "day_tokens_used": row[2]}
 
-    def list_approvals(self, *, user_id: str, status: str = "pending") -> list[dict[str, Any]]:
+    def list_approvals(
+        self, *, user_id: str, status: str = "pending", limit: int = 50
+    ) -> list[dict[str, Any]]:
+        if status not in {"pending", "recent"}:
+            raise ValueError("Unsupported approval listing status")
         with self._transaction(user_id=user_id) as conn:
             rows = conn.execute(
                 """
                 SELECT id, run_id, status, tool_name, destination, summary_json,
-                       expires_at, created_at, decided_at
-                FROM public.approvals WHERE user_id = %s AND status = %s
-                ORDER BY created_at DESC LIMIT 100
+                       action_hash, expires_at, created_at, decided_at
+                FROM public.approvals
+                WHERE user_id = %s
+                  AND ((%s = 'pending' AND status = 'pending' AND expires_at > now())
+                    OR (%s = 'recent' AND status <> 'pending'
+                        AND created_at >= now() - interval '30 days'))
+                ORDER BY created_at DESC, id DESC LIMIT %s
                 """,
-                (user_id, status),
+                (user_id, status, status, max(1, min(limit, 100))),
             ).fetchall()
         return [
             {
                 "id": str(r[0]), "run_id": str(r[1]), "status": r[2],
                 "tool_name": r[3], "destination": r[4], "summary": r[5],
-                "expires_at": r[6].isoformat(), "created_at": r[7].isoformat(),
-                "decided_at": r[8].isoformat() if r[8] else None,
+                "action_hash": str(r[6]).strip(),
+                "expires_at": r[7].isoformat(), "created_at": r[8].isoformat(),
+                "decided_at": r[9].isoformat() if r[9] else None,
             }
             for r in rows
         ]
+
+    def list_memories(
+        self, *, user_id: str, status: str | None = None, limit: int = 100
+    ) -> list[MemoryRecord]:
+        with self._transaction(user_id=user_id) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, user_id, fact_text, category, source, source_ref, status,
+                       reviewed_at, created_at, updated_at
+                FROM public.memories
+                WHERE user_id = %s
+                  AND ((%s::text IS NULL AND status <> 'disabled') OR status = %s::text)
+                ORDER BY updated_at DESC, id DESC
+                LIMIT %s
+                """,
+                (user_id, status, status, max(1, min(limit, 100))),
+            ).fetchall()
+        return [
+            MemoryRecord(
+                id=str(row[0]), user_id=str(row[1]), fact_text=row[2], category=row[3],
+                source=row[4], source_ref=row[5], status=row[6], reviewed_at=row[7],
+                created_at=row[8], updated_at=row[9],
+            )
+            for row in rows
+        ]
+
+    def delete_memory(self, *, user_id: str, memory_id: str) -> bool:
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                UPDATE public.memories
+                SET status = 'disabled', reviewed_at = COALESCE(reviewed_at, now()),
+                    updated_at = now()
+                WHERE id = %s AND user_id = %s
+                RETURNING id
+                """,
+                (memory_id, user_id),
+            ).fetchone()
+        return row is not None
+
+    def delete_user_account(self, *, user_id: str) -> dict[str, Any]:
+        """Delete user-owned rows and anonymize audit evidence in one DB transaction."""
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                SELECT status, user_id_hash, deleted_at, purge_after, already_deleted
+                FROM public.delete_user_account_with_identity(%s)
+                """,
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("Account deletion returned no result")
+        return {
+            "status": row[0], "user_id_hash": str(row[1]).strip() if row[1] else None,
+            "deleted_at": row[2], "purge_after": row[3], "already_deleted": bool(row[4]),
+        }
 
     def decide_approval_and_enqueue(
         self,

@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -94,7 +95,9 @@ fun SettingsScreen(
     }
 
     var showDeleteDialog by remember { mutableStateOf(false) }
-    var deleteRequestedInDemo by remember { mutableStateOf(false) }
+    var deleteConfirmation by rememberSaveable { mutableStateOf("") }
+    var isDeletingAccount by remember { mutableStateOf(false) }
+    var deletionError by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = modifier
@@ -545,26 +548,20 @@ fun SettingsScreen(
                 }
                 Text(
                     text = if (isRtl) {
-                        "حذف الحساب يزيل جميع بيانات الجلسة والذاكرة والسجلات بشكل نهائي لا يمكن التراجع عنه."
+                        "حذف الحساب يزيل الذاكرة والموافقات والجلسات، ويُخفي هوية سجلات التدقيق المحتفظ بها."
                     } else {
-                        "Deleting your account permanently removes all session data, memory facts, and logs."
+                        "Deleting your account removes memories, approvals, sessions, and refresh tokens; retained audit records are anonymized."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = colorScheme.onErrorContainer
                 )
-                if (deleteRequestedInDemo) {
-                    Text(
-                        text = if (isRtl) {
-                            "تم تأكيد محاكاة الحذف في الوضع التجريبي المحلي."
-                        } else {
-                            "Demo deletion confirmed locally."
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = colorScheme.onErrorContainer
-                    )
-                }
                 Button(
-                    onClick = { showDeleteDialog = true },
+                    onClick = {
+                        deleteConfirmation = ""
+                        deletionError = null
+                        showDeleteDialog = true
+                    },
+                    enabled = session != null && !isDeletingAccount,
                     shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colorScheme.error,
@@ -587,7 +584,7 @@ fun SettingsScreen(
 
     if (showDeleteDialog) {
         AlertDialog(
-            onDismissRequest = { showDeleteDialog = false },
+            onDismissRequest = { if (!isDeletingAccount) showDeleteDialog = false },
             title = {
                 Text(
                     text = if (isRtl) "تأكيد حذف الحساب" else "Confirm Account Deletion",
@@ -595,20 +592,59 @@ fun SettingsScreen(
                 )
             },
             text = {
-                Text(
-                    text = if (isRtl) {
-                        "هذا إجراء تجريبي محلي فقط ولا يتصل بأي خادم. هل تريد متابعة المحاكاة؟"
-                    } else {
-                        "This is a local demo simulation with no server connection. Continue simulation?"
-                    },
-                    style = MaterialTheme.typography.bodyMedium
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(NabdbotSpacing.sm)) {
+                    Text(
+                        text = if (isRtl) {
+                            "سيُحذف الحساب من الخادم. اكتب DELETE MY ACCOUNT للمتابعة. عند انقطاع الاتصال، احتفظ بتسجيل الدخول وأعد المحاولة بعد التحقق."
+                        } else {
+                            "This deletes the account on the server. Type DELETE MY ACCOUNT to continue. If the connection is lost, your session stays intact so you can safely retry."
+                        },
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    OutlinedTextField(
+                        value = deleteConfirmation,
+                        onValueChange = { deleteConfirmation = it },
+                        label = { Text("DELETE MY ACCOUNT") },
+                        singleLine = true,
+                        enabled = !isDeletingAccount,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (isDeletingAccount) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(NabdbotSpacing.sm))
+                            Text(if (isRtl) "جارٍ حذف الحساب..." else "Deleting account…")
+                        }
+                    }
+                    deletionError?.let {
+                        Text(it, color = colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
             },
             confirmButton = {
                 Button(
+                    enabled = !isDeletingAccount && deleteConfirmation == "DELETE MY ACCOUNT",
                     onClick = {
-                        deleteRequestedInDemo = true
-                        showDeleteDialog = false
+                        isDeletingAccount = true
+                        deletionError = null
+                        scope.launch {
+                            val result = NabdbotApi.deleteAccount(baseUrl.trim().trimEnd('/'), deleteConfirmation)
+                            result.fold(
+                                onSuccess = {
+                                    showDeleteDialog = false
+                                    deleteConfirmation = ""
+                                },
+                                onFailure = { error ->
+                                    val backendError = error as? BackendException
+                                    deletionError = if (backendError == null || backendError.code == 0 || backendError.code >= 500) {
+                                        if (isRtl) "تعذّر تأكيد النتيجة بسبب الاتصال. لم تُمسح الجلسة؛ أعد المحاولة." else "Could not confirm the result because of a connection/server error. Your session was kept; retry deletion."
+                                    } else {
+                                        backendError.messageAr
+                                    }
+                                }
+                            )
+                            isDeletingAccount = false
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colorScheme.error,

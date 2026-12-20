@@ -26,6 +26,35 @@ class SSETicketError(PermissionError):
         self.message = message
 
 
+@dataclass(slots=True)
+class MemoryRecord:
+    id: str
+    user_id: str
+    fact_text: str
+    category: str | None
+    source: str
+    source_ref: str | None
+    status: str
+    reviewed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(slots=True)
+class ApprovalRecord:
+    id: str
+    run_id: str
+    user_id: str
+    status: str
+    tool_name: str
+    destination: str | None
+    summary: dict[str, Any]
+    action_hash: str
+    expires_at: datetime
+    created_at: datetime
+    decided_at: datetime | None = None
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -104,6 +133,8 @@ class InMemoryStore:
         self._run_events: dict[str, list[RunEventRecord]] = {}
         self._next_event_id: int = 1
         self._sse_tickets: dict[str, SSETicketRecord] = {}
+        self._memories: dict[str, MemoryRecord] = {}
+        self._approvals: dict[str, ApprovalRecord] = {}
 
     # ------------------------------------------------------------------
     # Conversations CRUD
@@ -456,11 +487,171 @@ class InMemoryStore:
             del self._sse_tickets[key]
 
     # ------------------------------------------------------------------
-    # Approvals (Empty list in MVP Slice 1)
+    # Approvals and memories (development-store parity)
     # ------------------------------------------------------------------
 
+    def create_approval(
+        self,
+        *,
+        user_id: str,
+        run_id: str,
+        tool_name: str,
+        action_hash: str,
+        destination: str | None = None,
+        summary: dict[str, Any] | None = None,
+        expires_at: datetime | None = None,
+        approval_id: str | None = None,
+    ) -> ApprovalRecord:
+        now = self._clock()
+        record = ApprovalRecord(
+            id=approval_id or str(uuid.uuid4()),
+            run_id=run_id,
+            user_id=user_id,
+            status="pending",
+            tool_name=tool_name,
+            destination=destination,
+            summary=dict(summary or {}),
+            action_hash=action_hash,
+            expires_at=expires_at or now + timedelta(minutes=5),
+            created_at=now,
+        )
+        with self._lock:
+            self._approvals[record.id] = record
+        return record
+
     def list_approvals(
-        self, *, user_id: str, status: str = "pending"
+        self, *, user_id: str, status: str = "pending", limit: int = 50
     ) -> list[dict[str, Any]]:
-        _ = (user_id, status)
-        return []
+        now = self._clock()
+        with self._lock:
+            for approval in self._approvals.values():
+                if approval.status == "pending" and now >= approval.expires_at:
+                    approval.status = "expired"
+            records = [
+                approval
+                for approval in self._approvals.values()
+                if approval.user_id == user_id
+                and (
+                    (status == "pending" and approval.status == "pending")
+                    or (
+                        status == "recent"
+                        and approval.status != "pending"
+                        and approval.created_at >= now - timedelta(days=30)
+                    )
+                )
+                and (status != "pending" or approval.expires_at > now)
+            ]
+        records.sort(key=lambda item: item.created_at, reverse=True)
+        return [
+            {
+                "id": item.id,
+                "run_id": item.run_id,
+                "status": item.status,
+                "tool_name": item.tool_name,
+                "destination": item.destination,
+                "summary": dict(item.summary),
+                "action_hash": item.action_hash,
+                "expires_at": item.expires_at.isoformat(),
+                "created_at": item.created_at.isoformat(),
+                "decided_at": item.decided_at.isoformat() if item.decided_at else None,
+            }
+            for item in records[: max(1, min(limit, 100))]
+        ]
+
+    def decide_approval_and_enqueue(
+        self,
+        *,
+        user_id: str,
+        approval_id: str,
+        decision: str,
+        action_hash: str,
+    ) -> dict[str, Any]:
+        now = self._clock()
+        with self._lock:
+            approval = self._approvals.get(approval_id)
+            if approval is None or approval.user_id != user_id:
+                return {
+                    "approval_id": None,
+                    "status": None,
+                    "decided_at": None,
+                    "outcome": "not_found",
+                    "outbox_id": None,
+                }
+            if approval.status == "pending" and now >= approval.expires_at:
+                approval.status = "expired"
+                outcome = "expired"
+            elif approval.status == "expired":
+                outcome = "expired"
+            elif approval.status == "consumed":
+                outcome = "already_consumed"
+            elif approval.status != "pending":
+                outcome = "already_decided"
+            elif approval.action_hash != action_hash:
+                outcome = "action_hash_mismatch"
+            else:
+                approval.status = "approved" if decision == "approve" else "rejected"
+                approval.decided_at = now
+                outcome = "decided"
+            return {
+                "approval_id": approval.id,
+                "status": approval.status,
+                "decided_at": approval.decided_at,
+                "outcome": outcome,
+                "outbox_id": None,
+            }
+
+    def create_memory(
+        self,
+        *,
+        user_id: str,
+        fact_text: str,
+        source: str = "user_explicit",
+        category: str | None = None,
+        source_ref: str | None = None,
+        status: str = "pending_review",
+        memory_id: str | None = None,
+    ) -> MemoryRecord:
+        now = self._clock()
+        record = MemoryRecord(
+            id=memory_id or str(uuid.uuid4()),
+            user_id=user_id,
+            fact_text=fact_text,
+            category=category,
+            source=source,
+            source_ref=source_ref,
+            status=status,
+            reviewed_at=now if status != "pending_review" else None,
+            created_at=now,
+            updated_at=now,
+        )
+        with self._lock:
+            self._memories[record.id] = record
+        return record
+
+    def list_memories(
+        self, *, user_id: str, status: str | None = None, limit: int = 100
+    ) -> list[MemoryRecord]:
+        with self._lock:
+            records = [
+                record
+                for record in self._memories.values()
+                if record.user_id == user_id
+                and (
+                    record.status == status
+                    if status is not None
+                    else record.status != "disabled"
+                )
+            ]
+        records.sort(key=lambda item: item.updated_at, reverse=True)
+        return records[: max(1, min(limit, 100))]
+
+    def delete_memory(self, *, user_id: str, memory_id: str) -> bool:
+        now = self._clock()
+        with self._lock:
+            record = self._memories.get(memory_id)
+            if record is None or record.user_id != user_id:
+                return False
+            record.status = "disabled"
+            record.reviewed_at = record.reviewed_at or now
+            record.updated_at = now
+            return True

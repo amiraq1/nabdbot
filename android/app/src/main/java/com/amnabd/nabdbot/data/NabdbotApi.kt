@@ -39,6 +39,31 @@ data class ConversationMessage(
     val createdAt: String
 )
 
+data class ApprovalItem(
+    val id: String,
+    val runId: String,
+    val status: String,
+    val toolName: String,
+    val destination: String?,
+    val summary: String,
+    val actionHash: String,
+    val expiresAt: String
+)
+
+data class ApprovalDecisionReply(
+    val approvalId: String,
+    val status: String,
+    val queued: Boolean
+)
+
+data class MemoryItem(
+    val id: String,
+    val factText: String,
+    val category: String?,
+    val source: String,
+    val status: String
+)
+
 data class OidcStartResponse(
     val authorizationUrl: String,
     val state: String,
@@ -96,6 +121,12 @@ private fun httpErrorMessage(code: Int, apiCode: String?): String = when (apiCod
         "تعذّر التحقق من حساب Google."
     "REFRESH_TOKEN_REUSE", "REFRESH_TOKEN_INVALID" -> "انتهت جلسة الدخول. سجّل الدخول مجدداً."
     "SESSION_LIMIT_REACHED" -> "وصل الحساب إلى الحد الأقصى للجلسات النشطة."
+    "ACCOUNT_DELETED" -> "تم حذف الحساب ولا يمكن تسجيل الدخول بهذه الهوية."
+    "APPROVAL_EXPIRED" -> "انتهت صلاحية طلب الموافقة."
+    "APPROVAL_ALREADY_DECIDED", "APPROVAL_ALREADY_CONSUMED" -> "تم حسم طلب الموافقة مسبقاً."
+    "APPROVAL_NOT_FOUND" -> "طلب الموافقة غير موجود."
+    "MEMORY_NOT_FOUND" -> "عنصر الذاكرة غير موجود."
+    "ACCOUNT_DELETION_CONFIRMATION_REQUIRED" -> "أدخل عبارة تأكيد حذف الحساب كما هي."
     "REQUEST_VALIDATION_ERROR" -> "الطلب غير صالح. راجع البيانات وأعد المحاولة."
     else -> when (code) {
         400, 422 -> "طلب غير صالح. راجع البيانات وأعد المحاولة."
@@ -334,6 +365,148 @@ object NabdbotApi {
             }
             Unit
         }.mapFailure()
+    }
+
+    suspend fun listApprovals(
+        baseUrl: String,
+        status: String = "pending",
+        limit: Int = 50
+    ): Result<List<ApprovalItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(status == "pending" || status == "recent")
+            val json = JSONObject(
+                authenticatedRequest(baseUrl, "") { activeToken ->
+                    executeRequest(
+                        baseUrl,
+                        "/v1/approvals?status=$status&limit=${limit.coerceIn(1, 100)}",
+                        "GET",
+                        activeToken
+                    )
+                }
+            )
+            val items = json.optJSONArray("items")
+            buildList {
+                if (items != null) for (index in 0 until items.length()) {
+                    val item = items.optJSONObject(index) ?: continue
+                    add(
+                        ApprovalItem(
+                            id = item.optString("id"),
+                            runId = item.optString("run_id"),
+                            status = item.optString("status"),
+                            toolName = item.optString("tool_name"),
+                            destination = item.optNullableString("destination"),
+                            summary = item.optJSONObject("summary")?.toString().orEmpty(),
+                            actionHash = item.optString("action_hash"),
+                            expiresAt = item.optString("expires_at")
+                        )
+                    )
+                }
+            }
+        }.mapFailure()
+    }
+
+    suspend fun approveApproval(
+        baseUrl: String,
+        approvalId: String,
+        actionHash: String
+    ): Result<ApprovalDecisionReply> = decideApproval(baseUrl, approvalId, actionHash, "approve")
+
+    suspend fun denyApproval(
+        baseUrl: String,
+        approvalId: String,
+        actionHash: String
+    ): Result<ApprovalDecisionReply> = decideApproval(baseUrl, approvalId, actionHash, "reject")
+
+    private suspend fun decideApproval(
+        baseUrl: String,
+        approvalId: String,
+        actionHash: String,
+        decision: String
+    ): Result<ApprovalDecisionReply> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(approvalId.isNotBlank() && actionHash.matches(Regex("^[0-9a-f]{64}$")))
+            val body = JSONObject().put("decision", decision).put("action_hash", actionHash).toString()
+            val json = JSONObject(
+                authenticatedRequest(baseUrl, "") { activeToken ->
+                    executeRequest(
+                        baseUrl,
+                        "/v1/approvals/${encodePath(approvalId)}/decision",
+                        "POST",
+                        activeToken,
+                        body
+                    )
+                }
+            )
+            ApprovalDecisionReply(
+                approvalId = json.optString("approval_id"),
+                status = json.optString("status"),
+                queued = json.optBoolean("queued")
+            )
+        }.mapFailure()
+    }
+
+    suspend fun listMemories(baseUrl: String, limit: Int = 100): Result<List<MemoryItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val json = JSONObject(
+                    authenticatedRequest(baseUrl, "") { activeToken ->
+                        executeRequest(
+                            baseUrl,
+                            "/v1/memories?limit=${limit.coerceIn(1, 100)}",
+                            "GET",
+                            activeToken
+                        )
+                    }
+                )
+                val items = json.optJSONArray("items")
+                buildList {
+                    if (items != null) for (index in 0 until items.length()) {
+                        val item = items.optJSONObject(index) ?: continue
+                        add(
+                            MemoryItem(
+                                id = item.optString("id"),
+                                factText = item.optString("fact_text"),
+                                category = item.optNullableString("category"),
+                                source = item.optString("source"),
+                                status = item.optString("status")
+                            )
+                        )
+                    }
+                }
+            }.mapFailure()
+        }
+
+    suspend fun deleteMemory(baseUrl: String, memoryId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                require(memoryId.isNotBlank())
+                authenticatedRequest(baseUrl, "") { activeToken ->
+                    executeRequest(
+                        baseUrl,
+                        "/v1/memories/${encodePath(memoryId)}",
+                        "DELETE",
+                        activeToken
+                    )
+                }
+                Unit
+            }.mapFailure()
+        }
+
+    suspend fun deleteAccount(baseUrl: String, confirmation: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val body = JSONObject().put("confirmation", confirmation).toString()
+                authenticatedRequest(baseUrl, "") { activeToken ->
+                    executeRequest(baseUrl, "/v1/account", "DELETE", activeToken, body)
+                }
+                clearSessionAfterAccountDeletion()
+                Unit
+            }.mapFailure()
+        }
+
+    private fun clearSessionAfterAccountDeletion() {
+        sessionStore?.clear()
+        unauthenticatedListener?.invoke()
     }
 
     suspend fun sendMessage(
