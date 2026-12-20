@@ -1,0 +1,147 @@
+"""Fail-closed production mode and authentication regression tests."""
+
+from __future__ import annotations
+
+import secrets
+
+from fastapi import Request
+from fastapi.testclient import TestClient
+import pytest
+
+from app.core.auth import authenticate_request
+from app.core.config import Settings
+from app.core.errors import APIError
+from app.main import create_app
+from app.modules.store import InMemoryStore, PostgresConfigurationError, PostgresStore
+
+
+def _production_settings(**overrides: object) -> Settings:
+    values: dict[str, object] = {
+        "app_env": "production",
+        "database_url": "postgresql://nabdbot_test_app:placeholder@127.0.0.1/nabdbot_test?sslmode=verify-full",
+        "oidc_client_id": "production-test-client",
+        "oidc_redirect_uris": ("com.nabdbot.app:/oauth2redirect",),
+        "jwt_secret": secrets.token_urlsafe(48),
+        "nomask_api_key": "test-only-provider-key",
+    }
+    values.update(overrides)
+    return Settings(**values)  # type: ignore[arg-type]
+
+
+def _request(authorization: str | None) -> Request:
+    headers = [] if authorization is None else [(b"authorization", authorization.encode())]
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/v1/conversations",
+            "headers": headers,
+            "client": ("127.0.0.1", 54321),
+            "scheme": "http",
+        }
+    )
+
+
+def test_environment_defaults_to_production_and_missing_config_fails_startup() -> None:
+    settings = Settings.from_env({})
+    assert settings.app_env == "production"
+
+    with pytest.raises(ValueError, match="Missing required production configuration"):
+        with TestClient(create_app(settings=settings)):
+            pass
+
+
+def test_production_rejects_development_authentication_configuration() -> None:
+    for overrides in (
+        {"dev_bearer_token": "legacy-dev-token"},
+        {"allow_localhost_dev_no_auth": True},
+    ):
+        settings = _production_settings(**overrides)
+        with pytest.raises(ValueError, match="Development authentication settings are forbidden"):
+            with TestClient(create_app(settings=settings)):
+                pass
+
+
+def test_production_never_accepts_dev_token_or_localhost_bypass() -> None:
+    settings = _production_settings(
+        dev_bearer_token="legacy-dev-token",
+        allow_localhost_dev_no_auth=True,
+    )
+    with pytest.raises(APIError) as missing:
+        authenticate_request(_request(None), settings)
+    assert missing.value.status_code == 401
+    assert missing.value.code == "AUTH_MISSING_TOKEN"
+
+    with pytest.raises(APIError) as rejected:
+        authenticate_request(_request("Bearer legacy-dev-token"), settings)
+    assert rejected.value.status_code == 401
+    assert rejected.value.code == "AUTH_INVALID_TOKEN"
+
+
+def test_production_rejects_in_memory_store_at_startup() -> None:
+    settings = _production_settings()
+    with pytest.raises(PostgresConfigurationError, match="Production mode requires PostgresStore"):
+        with TestClient(create_app(settings=settings, store=InMemoryStore())):
+            pass
+
+
+@pytest.mark.parametrize("sslmode", ["disable", "allow", "prefer", None])
+def test_production_rejects_postgres_dsn_without_strict_tls(sslmode: str | None) -> None:
+    suffix = f"?sslmode={sslmode}" if sslmode is not None else ""
+    settings = _production_settings(
+        database_url=f"postgresql://nabdbot_test_app:placeholder@127.0.0.1/nabdbot_test{suffix}"
+    )
+    with pytest.raises(ValueError, match="sslmode"):
+        settings.validate_production()
+
+
+@pytest.mark.parametrize("sslmode", ["require", "verify-ca", "verify-full"])
+def test_production_accepts_strict_postgres_tls_modes(sslmode: str) -> None:
+    settings = _production_settings(
+        database_url=(
+            "postgresql://nabdbot_test_app:placeholder@127.0.0.1/"
+            f"nabdbot_test?sslmode={sslmode}"
+        )
+    )
+    settings.validate_production()
+
+
+def test_postgres_store_enforces_production_tls_for_its_actual_dsn() -> None:
+    insecure_store = PostgresStore(
+        "postgresql://nabdbot_test_app:placeholder@127.0.0.1/nabdbot_test?sslmode=disable"
+    )
+    with pytest.raises(PostgresConfigurationError, match="sslmode"):
+        insecure_store.enforce_production_tls()
+
+    secure_store = PostgresStore(
+        "postgresql://nabdbot_test_app:placeholder@127.0.0.1/nabdbot_test?sslmode=verify-full"
+    )
+    secure_store.enforce_production_tls()
+    assert secure_store._require_tls is True
+
+
+@pytest.mark.parametrize(
+    "secret",
+    ["a" * 32, "01234567890123456789012345678901", "abcd" * 8],
+)
+def test_production_rejects_low_entropy_jwt_secrets(secret: str) -> None:
+    settings = _production_settings(jwt_secret=secret)
+    with pytest.raises(ValueError, match="high-entropy"):
+        settings.validate_production()
+
+
+@pytest.mark.parametrize(
+    "placeholder",
+    ["changeme", "secret", "password", "example", "default", "dev-token"],
+)
+def test_production_rejects_placeholder_jwt_secrets(placeholder: str) -> None:
+    settings = _production_settings(
+        jwt_secret=f"{secrets.token_urlsafe(48)}-{placeholder}-not-for-production"
+    )
+    with pytest.raises(ValueError, match="high-entropy"):
+        settings.validate_production()
+
+
+def test_production_accepts_high_entropy_random_jwt_secret() -> None:
+    settings = _production_settings(jwt_secret=secrets.token_urlsafe(48))
+    settings.validate_production()

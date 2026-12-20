@@ -1,11 +1,4 @@
-"""Development authentication dependency for FastAPI Slice 1.
-
-WARNING: This is NOT production authentication. It provides a dev bearer token
-(`NABDBOT_DEV_TOKEN`) or an explicit localhost-only dev bypass
-(`NABDBOT_ALLOW_LOCALHOST_DEV=true`) for Slice 1 local/CI testing.
-Production authentication (Google OIDC + PKCE, JWKS/nonce validation, and
-DB-backed session/refresh rotation) will replace this module next.
-"""
+"""Fail-closed request authentication for production JWT and explicit dev/test modes."""
 
 from __future__ import annotations
 
@@ -16,6 +9,7 @@ from fastapi import Depends, Request
 
 from .config import Settings
 from .errors import APIError
+from .tokens import TokenValidationError, verify_access_token
 
 _LOCALHOST_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
@@ -26,6 +20,7 @@ class AuthContext:
 
     user_id: str
     auth_mode: str
+    session_id: str | None = None
 
 
 def get_settings(request: Request) -> Settings:
@@ -33,9 +28,40 @@ def get_settings(request: Request) -> Settings:
 
 
 def authenticate_request(request: Request, settings: Settings) -> AuthContext:
-    """Authenticate an HTTP request using dev bearer token or explicit localhost mode."""
+    """Authenticate without ever falling back from production JWT to dev auth."""
+    auth_header = request.headers.get("authorization")
+    jwt_mode = settings.app_env == "production" or (
+        settings.app_env == "test" and bool(settings.jwt_secret)
+    )
+    if jwt_mode:
+        if not auth_header:
+            raise APIError(
+                status_code=401,
+                code="AUTH_MISSING_TOKEN",
+                message="Authorization Bearer token is required.",
+            )
+        scheme, _, token = auth_header.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            raise APIError(
+                status_code=401,
+                code="AUTH_INVALID_SCHEME",
+                message="Authorization header must use the Bearer scheme.",
+            )
+        try:
+            claims = verify_access_token(settings, token.strip())
+        except TokenValidationError as exc:
+            raise APIError(
+                status_code=401,
+                code="AUTH_INVALID_TOKEN",
+                message="Invalid or expired access token.",
+            ) from exc
+        return AuthContext(
+            user_id=str(claims["sub"]),
+            session_id=str(claims["sid"]),
+            auth_mode="jwt" if settings.app_env == "production" else "test-jwt",
+        )
+
     if settings.dev_bearer_token is not None:
-        auth_header = request.headers.get("authorization")
         if not auth_header:
             raise APIError(
                 status_code=401,
@@ -76,7 +102,7 @@ def authenticate_request(request: Request, settings: Settings) -> AuthContext:
     raise APIError(
         status_code=401,
         code="AUTH_NOT_CONFIGURED",
-        message="Authentication failed: NABDBOT_DEV_TOKEN is unset and localhost dev mode is disabled.",
+        message="Authentication is not configured.",
     )
 
 
@@ -84,5 +110,14 @@ def require_auth(
     request: Request,
     settings: Settings = Depends(get_settings),
 ) -> AuthContext:
-    """FastAPI dependency enforcing Slice 1 dev authentication."""
-    return authenticate_request(request, settings)
+    """FastAPI dependency and session-revocation gate."""
+    auth = authenticate_request(request, settings)
+    if auth.session_id is not None:
+        store = request.app.state.store
+        if not store.is_session_active(user_id=auth.user_id, session_id=auth.session_id):
+            raise APIError(
+                status_code=401,
+                code="AUTH_SESSION_REVOKED",
+                message="Authenticated session is no longer active.",
+            )
+    return auth

@@ -1,29 +1,35 @@
-"""FastAPI Slice 1 application factory and REST/SSE endpoints for Nabdbot.
-
-NOTE: Slice 1 uses an explicit in-memory dev store and dev bearer/localhost auth.
-PostgreSQL + FORCE RLS (`SET LOCAL app.current_user_id`), Google OIDC + PKCE,
-and async Worker execution are wired in the next slices.
-"""
+"""FastAPI application with production PostgreSQL/RLS and explicit dev/test modes."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import time
 from typing import Any, AsyncIterator
+import secrets
 import uuid
 
 from fastapi import Depends, FastAPI, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.auth import AuthContext, authenticate_request, require_auth
 from app.core.config import Settings
 from app.core.errors import APIError, error_response
+from app.core.oidc import (
+    GoogleOIDCClient,
+    OIDCProvider,
+    OIDCValidationError,
+    pkce_s256,
+)
 from app.core.timings import TimingsConfig, load_timings
+from app.core.tokens import issue_access_token
 from app.modules.gateway import (
     GatewayError,
     GatewayResult,
@@ -32,7 +38,14 @@ from app.modules.gateway import (
     ModelGatewayProtocol,
 )
 from app.modules.policy import DEFAULT_POLICY_ENGINE, PolicyEngine, PolicyViolationError
-from app.modules.store import InMemoryStore, SSETicketError
+from app.modules.store import (
+    InMemoryStore,
+    OIDCChallengeError,
+    PostgresConfigurationError,
+    PostgresStore,
+    SSETicketError,
+    SessionLimitError,
+)
 
 _TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled", "timed_out"})
 _FORBIDDEN_TICKET_QUERY_KEYS = frozenset(
@@ -81,6 +94,43 @@ class CreateMessageRequest(BaseModel):
     mode: str | None = None
     tools: list[str] | None = None
     stream: bool = False
+
+
+class OIDCStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    redirect_uri: str = Field(min_length=1, max_length=2048)
+    code_challenge: str = Field(min_length=43, max_length=43, pattern=r"^[A-Za-z0-9_-]{43}$")
+    code_challenge_method: str = Field(default="S256", pattern="^S256$")
+
+
+class OIDCExchangeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=4096)
+    state: str = Field(min_length=20, max_length=256)
+    code_verifier: str = Field(min_length=43, max_length=128)
+    redirect_uri: str = Field(min_length=1, max_length=2048)
+    device_id: str | None = Field(default=None, max_length=128)
+
+
+class RefreshRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    refresh_token: str = Field(min_length=32, max_length=512)
+
+
+class LogoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    refresh_token: str = Field(min_length=32, max_length=512)
+    all_sessions: bool = False
+
+
+class CancelRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="user_requested", min_length=1, max_length=64)
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -142,9 +192,78 @@ def _sanitize_provider_secret(message: str, provider_key: str | None) -> str:
     return message
 
 
+def _estimate_tokens(messages: list[dict[str, str]]) -> int:
+    input_tokens = sum((len(item.get("content", "")) + 3) // 4 for item in messages)
+    return max(1, input_tokens + 512)
+
+
+def _reserve_quota(
+    store: Any, *, user_id: str, model: str, messages: list[dict[str, str]]
+) -> dict[str, Any] | None:
+    reserve = getattr(store, "reserve_model_quota", None)
+    if reserve is None:
+        return None
+    estimated_tokens = _estimate_tokens(messages)
+    result = reserve(
+        user_id=user_id,
+        provider="nomask",
+        model=model,
+        estimated_tokens=estimated_tokens,
+        allow_paid_fallback=False,
+    )
+    if not result.get("allowed"):
+        raise APIError(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            code="MODEL_QUOTA_EXCEEDED",
+            message="The model quota limit has been reached.",
+            retryable=True,
+            details={"reason": result.get("reason"), "status": result.get("status")},
+        )
+    return {
+        "provider": "nomask",
+        "model": model,
+        "estimated_tokens": estimated_tokens,
+        "minute_window_start": result["minute_window_start"],
+        "day_window_start": result["day_window_start"],
+    }
+
+
+def _settle_quota(
+    store: Any,
+    *,
+    user_id: str,
+    reservation: dict[str, Any] | None,
+    actual_tokens: int,
+) -> None:
+    settle = getattr(store, "settle_model_quota", None)
+    if reservation is None or settle is None:
+        return
+    settle(
+        user_id=user_id,
+        provider=reservation["provider"],
+        model=reservation["model"],
+        estimated_tokens=reservation["estimated_tokens"],
+        actual_tokens=max(0, actual_tokens),
+        minute_window_start=reservation["minute_window_start"],
+        day_window_start=reservation["day_window_start"],
+    )
+
+
+def _settle_unstarted_stream_quota(
+    store: Any, *, user_id: str, reservation: dict[str, Any] | None
+) -> None:
+    try:
+        _settle_quota(
+            store, user_id=user_id, reservation=reservation, actual_tokens=0
+        )
+    except Exception:
+        # If settlement is unavailable, the original reservation stays charged until expiry.
+        pass
+
+
 async def _generate_stream_reply(
     *,
-    store: InMemoryStore,
+    store: Any,
     gateway: ModelGatewayProtocol,
     user_id: str,
     conversation_id: str,
@@ -153,7 +272,19 @@ async def _generate_stream_reply(
     gateway_messages: list[dict[str, str]],
     request_id: str | None,
     provider_key: str | None,
+    quota_reservation: dict[str, Any] | None = None,
 ) -> None:
+    quota_settlement_attempted = False
+
+    def settle_quota_once(actual_tokens: int) -> None:
+        nonlocal quota_settlement_attempted
+        if quota_reservation is None or quota_settlement_attempted:
+            return
+        quota_settlement_attempted = True
+        _settle_quota(
+            store, user_id=user_id, reservation=quota_reservation, actual_tokens=actual_tokens
+        )
+
     try:
         result: GatewayResult | None = None
         stream_method = getattr(gateway, "stream_chat_reply", None)
@@ -197,6 +328,12 @@ async def _generate_stream_reply(
                 retryable=False,
             )
 
+        if quota_reservation is not None:
+            actual_tokens = result.usage.get("total_tokens", 0)
+            if isinstance(actual_tokens, bool) or not isinstance(actual_tokens, int):
+                actual_tokens = max(1, (len(result.content) + 3) // 4)
+            settle_quota_once(actual_tokens)
+
         store.add_message(
             user_id=user_id,
             conversation_id=conversation_id,
@@ -226,8 +363,26 @@ async def _generate_stream_reply(
                 "model": result.model,
             },
         )
+    except asyncio.CancelledError:
+        try:
+            current = store.get_run(user_id=user_id, run_id=run_id)
+            if current is not None and current.status not in _TERMINAL_RUN_STATUSES:
+                settle_quota_once(0)
+                store.update_run(
+                    user_id=user_id, run_id=run_id, status="cancelled",
+                    error_code="RUN_CANCELLED", finished=True
+                )
+                store.append_run_event(
+                    user_id=user_id, run_id=run_id, event_type="run.cancelled",
+                    payload={"run_id": run_id, "status": "cancelled", "code": "RUN_CANCELLED"}
+                )
+        except Exception:
+            # Preserve cancellation semantics even if the database is unavailable while shutting down.
+            pass
+        raise
     except GatewayError as exc:
         message = _sanitize_provider_secret(exc.message, provider_key)
+        settle_quota_once(0)
         store.update_run(
             user_id=user_id,
             run_id=run_id,
@@ -242,6 +397,7 @@ async def _generate_stream_reply(
             payload={"run_id": run_id, "code": exc.code, "message": message},
         )
     except Exception:
+        settle_quota_once(0)
         store.update_run(
             user_id=user_id,
             run_id=run_id,
@@ -351,11 +507,12 @@ def create_app(
     *,
     settings: Settings | None = None,
     timings_path: Path | str | None = None,
-    store: InMemoryStore | None = None,
+    store: Any | None = None,
     gateway: ModelGatewayProtocol | None = None,
     policy_engine: PolicyEngine | None = None,
+    oidc_provider: OIDCProvider | None = None,
 ) -> FastAPI:
-    """Create and configure the Nabdbot Slice 1 FastAPI application (fail-closed)."""
+    """Create an application with production PostgreSQL or explicit dev/test memory mode."""
     effective_settings = settings or Settings.from_env()
     effective_timings_path = (
         Path(timings_path)
@@ -365,8 +522,13 @@ def create_app(
     # Fail closed on startup if timings.json is missing, invalid, or breaks invariants.
     validated_timings: TimingsConfig = load_timings(effective_timings_path)
 
-    effective_store = store or InMemoryStore()
+    effective_store = store or (
+        PostgresStore.from_settings(effective_settings)
+        if effective_settings.app_env == "production"
+        else InMemoryStore()
+    )
     effective_policy = policy_engine or DEFAULT_POLICY_ENGINE
+    effective_oidc_provider = oidc_provider or GoogleOIDCClient(effective_settings)
     effective_gateway: ModelGatewayProtocol = gateway or ModelGateway(
         effective_settings, validated_timings
     )
@@ -375,31 +537,89 @@ def create_app(
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         # Re-validate timings contract on ASGI lifespan startup as well.
         app_instance.state.timings = load_timings(effective_timings_path)
+        if app_instance.state.settings.app_env == "production":
+            app_instance.state.settings.validate_production()
+            if not isinstance(app_instance.state.store, PostgresStore):
+                raise PostgresConfigurationError(
+                    "Production mode requires PostgresStore; in-memory fallback is forbidden"
+                )
+            app_instance.state.store.enforce_production_tls()
+            app_instance.state.store.verify_runtime_role()
         try:
             yield
         finally:
             pending = list(app_instance.state.stream_tasks)
+            pending_runs = [
+                (
+                    run_id,
+                    app_instance.state.run_task_users.get(run_id),
+                    run_id in app_instance.state.started_run_tasks,
+                    app_instance.state.run_quota_reservations.get(run_id),
+                )
+                for run_id, task in app_instance.state.run_tasks.items()
+                if task in pending
+            ]
             for task in pending:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+            for run_id, user_id, started, reservation in pending_runs:
+                if user_id is None:
+                    continue
+                run = app_instance.state.store.get_run(
+                    user_id=user_id, run_id=run_id
+                )
+                if run is not None and run.status == "running":
+                    if not started:
+                        _settle_unstarted_stream_quota(
+                            app_instance.state.store,
+                            user_id=user_id,
+                            reservation=reservation,
+                        )
+                    app_instance.state.store.cancel_run(
+                        user_id=user_id, run_id=run_id
+                    )
 
     app = FastAPI(
-        title="Nabdbot Backend API (Slice 1 Dev)",
-        version="0.1.0-slice1",
+        title="Nabdbot Backend API",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.state.settings = effective_settings
     app.state.timings = validated_timings
     app.state.store = effective_store
     app.state.gateway = effective_gateway
+    app.state.oidc_provider = effective_oidc_provider
     app.state.policy_engine = effective_policy
     app.state.stream_tasks = set()
+    app.state.run_tasks = {}
+    app.state.run_task_users = {}
+    app.state.started_run_tasks = set()
+    app.state.run_quota_reservations = {}
 
     app.add_middleware(
         _RequestContextMiddleware,
         max_body_bytes=validated_timings.api_limits.max_json_body_bytes,
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_request_validation_error(request: Request, exc: RequestValidationError):
+        sanitized_errors = [
+            {
+                "type": error.get("type", "value_error"),
+                "loc": list(error.get("loc", ())),
+                "msg": "Request validation failed.",
+            }
+            for error in exc.errors()
+        ]
+        return error_response(
+            request=request,
+            status_code=422,
+            code="REQUEST_VALIDATION_ERROR",
+            message="Request validation failed.",
+            retryable=False,
+            details={"errors": sanitized_errors},
+        )
 
     @app.exception_handler(APIError)
     async def handle_api_error(request: Request, exc: APIError):
@@ -433,17 +653,196 @@ def create_app(
             retryable=exc.retryable,
         )
 
+    @app.post("/v1/auth/oidc/start", status_code=status.HTTP_201_CREATED)
+    async def oidc_start(payload: OIDCStartRequest) -> dict[str, Any]:
+        settings: Settings = app.state.settings
+        if payload.redirect_uri not in settings.oidc_redirect_uris:
+            raise APIError(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="OIDC_REDIRECT_URI_REJECTED",
+                message="The redirect URI is not allowlisted.",
+            )
+        state = secrets.token_urlsafe(32)
+        nonce = secrets.token_urlsafe(32)
+        state_hash = hashlib.sha256(state.encode("utf-8")).hexdigest()
+        nonce_hash = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+        ttl = app.state.timings.auth_and_sessions.oidc_challenge_ttl_seconds
+        try:
+            authorization_url = app.state.oidc_provider.authorization_url(
+                state=state,
+                nonce=nonce,
+                redirect_uri=payload.redirect_uri,
+                code_challenge=payload.code_challenge,
+            )
+            expires_at = app.state.store.create_oidc_challenge(
+                state_hash=state_hash,
+                nonce_hash=nonce_hash,
+                code_challenge=payload.code_challenge,
+                redirect_uri=payload.redirect_uri,
+                ttl_seconds=ttl,
+            )
+        except (OIDCValidationError, OIDCChallengeError) as exc:
+            raise APIError(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="OIDC_UNAVAILABLE",
+                message="Sign-in is temporarily unavailable.",
+                retryable=True,
+            ) from exc
+        return {
+            "authorization_url": authorization_url,
+            "state": state,
+            "expires_in": ttl,
+            "expires_at": _iso(expires_at),
+        }
+
+    @app.post("/v1/auth/oidc/exchange")
+    async def oidc_exchange(payload: OIDCExchangeRequest) -> dict[str, Any]:
+        settings: Settings = app.state.settings
+        if payload.redirect_uri not in settings.oidc_redirect_uris:
+            raise APIError(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="OIDC_REDIRECT_URI_REJECTED",
+                message="The redirect URI is not allowlisted.",
+            )
+        state_hash = hashlib.sha256(payload.state.encode("utf-8")).hexdigest()
+        try:
+            challenge = app.state.store.consume_oidc_challenge(state_hash=state_hash)
+        except OIDCChallengeError as exc:
+            raise APIError(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                code="OIDC_STATE_INVALID",
+                message="The sign-in state is invalid, expired, or already used.",
+            ) from exc
+        if challenge["redirect_uri"] != payload.redirect_uri:
+            raise APIError(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                code="OIDC_REDIRECT_MISMATCH",
+                message="The redirect URI does not match the sign-in request.",
+            )
+        try:
+            verifier_challenge = pkce_s256(payload.code_verifier)
+        except OIDCValidationError as exc:
+            raise APIError(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="OIDC_PKCE_INVALID",
+                message="The PKCE verifier is invalid.",
+            ) from exc
+        if not hmac.compare_digest(verifier_challenge, challenge["code_challenge"]):
+            raise APIError(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                code="OIDC_PKCE_MISMATCH",
+                message="The PKCE verifier does not match the sign-in request.",
+            )
+        try:
+            claims = await app.state.oidc_provider.exchange_code(
+                code=payload.code,
+                redirect_uri=payload.redirect_uri,
+                code_verifier=payload.code_verifier,
+                nonce_hash=challenge["nonce_hash"],
+            )
+        except OIDCValidationError as exc:
+            raise APIError(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                code="OIDC_ID_TOKEN_INVALID",
+                message="Google identity verification failed.",
+            ) from exc
+        if claims.get("email_verified") is not True:
+            raise APIError(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                code="OIDC_EMAIL_UNVERIFIED",
+                message="The Google account must have a verified email address.",
+            )
+        try:
+            session = app.state.store.create_oidc_session(
+                provider_subject=claims["sub"],
+                email=claims["email"],
+                display_name=claims.get("name"),
+                device_id=payload.device_id,
+                max_sessions=app.state.timings.auth_and_sessions.max_concurrent_sessions_per_user,
+                refresh_token_ttl_days=app.state.timings.auth_and_sessions.refresh_token_ttl_days,
+            )
+        except SessionLimitError as exc:
+            raise APIError(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                code="SESSION_LIMIT_REACHED",
+                message="The account has reached its active session limit.",
+                retryable=False,
+            ) from exc
+        access_ttl = app.state.timings.auth_and_sessions.access_token_ttl_seconds
+        access_token = issue_access_token(
+            settings,
+            user_id=session["user_id"],
+            session_id=session["session_id"],
+            ttl_seconds=access_ttl,
+        )
+        return {
+            "token_type": "Bearer",
+            "access_token": access_token,
+            "expires_in": access_ttl,
+            "refresh_token": session["refresh_token"],
+            "refresh_expires_at": _iso(session["refresh_expires_at"]),
+        }
+
+    @app.post("/v1/auth/refresh")
+    async def refresh_auth(payload: RefreshRequest) -> dict[str, Any]:
+        ttl_days = app.state.timings.auth_and_sessions.refresh_token_ttl_days
+        rotated = app.state.store.rotate_refresh_token(
+            raw_refresh_token=payload.refresh_token,
+            ttl_days=ttl_days,
+        )
+        if rotated["status"] != "rotated":
+            code = (
+                "REFRESH_TOKEN_REUSE"
+                if rotated["status"] == "token_reuse_detected"
+                else "REFRESH_TOKEN_INVALID"
+            )
+            raise APIError(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                code=code,
+                message="The refresh token is invalid or no longer active.",
+            )
+        access_ttl = app.state.timings.auth_and_sessions.access_token_ttl_seconds
+        access_token = issue_access_token(
+            app.state.settings,
+            user_id=rotated["user_id"],
+            session_id=rotated["session_id"],
+            ttl_seconds=access_ttl,
+        )
+        return {
+            "token_type": "Bearer",
+            "access_token": access_token,
+            "expires_in": access_ttl,
+            "refresh_token": rotated["refresh_token"],
+            "refresh_expires_at": _iso(rotated["refresh_expires_at"]),
+        }
+
+    @app.post("/v1/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
+    async def logout(payload: LogoutRequest) -> Response:
+        revoke = getattr(app.state.store, "revoke_refresh_token_session", None)
+        if revoke is None or not revoke(
+            raw_refresh_token=payload.refresh_token,
+            all_sessions=payload.all_sessions,
+        ):
+            raise APIError(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                code="REFRESH_TOKEN_INVALID",
+                message="The refresh token is invalid or no longer active.",
+            )
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
         return {
             "status": "ok",
-            "slice": "dev-in-memory",
+            "slice": "production-postgres" if isinstance(app.state.store, PostgresStore) else "dev-memory",
             "spec_version": app.state.timings.spec_version,
             "provider_mode": (
                 "nomask" if app.state.settings.nomask_api_key else "dev-echo"
             ),
             "auth_mode": (
-                "dev-bearer"
+                "jwt"
+                if app.state.settings.app_env == "production"
+                else "dev-bearer"
                 if app.state.settings.dev_bearer_token is not None
                 else (
                     "dev-localhost"
@@ -575,6 +974,19 @@ def create_app(
         # Enforce mode and requested tools on the server BEFORE touching the gateway.
         app.state.policy_engine.enforce_tools(effective_mode, requested_tools)
 
+        history = app.state.store.list_messages(
+            user_id=auth.user_id, conversation_id=conversation_id, limit=19
+        ) or []
+        gateway_messages = [
+            {"role": message.role, "content": message.content} for message in history
+        ] + [{"role": "user", "content": content}]
+        quota_reservation = _reserve_quota(
+            app.state.store,
+            user_id=auth.user_id,
+            model=app.state.settings.nomask_model,
+            messages=gateway_messages,
+        )
+
         run = app.state.store.create_run(
             user_id=auth.user_id, conversation_id=conversation_id, mode=effective_mode
         )
@@ -607,33 +1019,44 @@ def create_app(
             payload={"message_id": user_msg.id, "role": "user"},
         )
 
-        history = (
-            app.state.store.list_messages(
-                user_id=auth.user_id, conversation_id=conversation_id, limit=20
-            )
-            or []
-        )
-        gateway_messages = [
-            {"role": m.role, "content": m.content} for m in history
-        ]
         request_id = getattr(request.state, "request_id", None)
 
         if payload.stream:
-            task = asyncio.create_task(
-                _generate_stream_reply(
-                    store=app.state.store,
-                    gateway=app.state.gateway,
-                    user_id=auth.user_id,
-                    conversation_id=conversation_id,
-                    run_id=run.id,
-                    mode=effective_mode,
-                    gateway_messages=gateway_messages,
-                    request_id=request_id,
-                    provider_key=provider_key,
-                )
-            )
+            async def run_stream_reply() -> None:
+                app.state.started_run_tasks.add(run.id)
+                try:
+                    await _generate_stream_reply(
+                        store=app.state.store,
+                        gateway=app.state.gateway,
+                        user_id=auth.user_id,
+                        conversation_id=conversation_id,
+                        run_id=run.id,
+                        mode=effective_mode,
+                        gateway_messages=gateway_messages,
+                        request_id=request_id,
+                        provider_key=provider_key,
+                        quota_reservation=quota_reservation,
+                    )
+                finally:
+                    app.state.started_run_tasks.discard(run.id)
+
+            task = asyncio.create_task(run_stream_reply())
             app.state.stream_tasks.add(task)
+            app.state.run_tasks[run.id] = task
+            app.state.run_task_users[run.id] = auth.user_id
+            if quota_reservation is not None:
+                app.state.run_quota_reservations[run.id] = quota_reservation
             task.add_done_callback(app.state.stream_tasks.discard)
+
+            def forget_run_task(
+                completed: asyncio.Task[None], run_key: str = run.id
+            ) -> None:
+                if app.state.run_tasks.get(run_key) is completed:
+                    app.state.run_tasks.pop(run_key, None)
+                    app.state.run_task_users.pop(run_key, None)
+                    app.state.run_quota_reservations.pop(run_key, None)
+
+            task.add_done_callback(forget_run_task)
             return {
                 "run": _serialize_run(running_run),
                 "user_message": _serialize_message(user_msg),
@@ -648,6 +1071,16 @@ def create_app(
                 provider_key=provider_key,
             )
         except GatewayError as exc:
+            try:
+                _settle_quota(
+                    app.state.store,
+                    user_id=auth.user_id,
+                    reservation=quota_reservation,
+                    actual_tokens=0,
+                )
+            except Exception:
+                # Keep the reservation if settlement is unavailable; never bypass quota.
+                pass
             app.state.store.update_run(
                 user_id=auth.user_id,
                 run_id=run.id,
@@ -662,6 +1095,21 @@ def create_app(
                 payload={"run_id": run.id, "error_code": exc.code},
             )
             raise
+
+        if quota_reservation is not None:
+            actual_tokens = result.usage.get("total_tokens", 0)
+            if isinstance(actual_tokens, bool) or not isinstance(actual_tokens, int):
+                actual_tokens = max(1, (len(result.content) + 3) // 4)
+            try:
+                _settle_quota(
+                    app.state.store,
+                    user_id=auth.user_id,
+                    reservation=quota_reservation,
+                    actual_tokens=actual_tokens,
+                )
+            except Exception:
+                # The original reservation remains charged until its quota window expires.
+                pass
 
         assistant_msg = app.state.store.add_message(
             user_id=auth.user_id,
@@ -714,17 +1162,55 @@ def create_app(
             "assistant_message": _serialize_message(assistant_msg),
         }
 
-    @app.post(
-        "/v1/runs/{run_id}/stream-ticket",
-        status_code=status.HTTP_201_CREATED,
-    )
+    @app.post("/v1/runs/{run_id}/cancel")
+    async def cancel_run(
+        run_id: str,
+        payload: CancelRunRequest | None = None,
+        auth: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        _ = payload
+        current = app.state.store.get_run(user_id=auth.user_id, run_id=run_id)
+        if current is None:
+            raise APIError(
+                status_code=status.HTTP_404_NOT_FOUND,
+                code="RUN_NOT_FOUND",
+                message="Run not found.",
+        )
+        task = app.state.run_tasks.get(run_id)
+        task_was_unstarted = (
+            task is not None
+            and not task.done()
+            and run_id not in app.state.started_run_tasks
+        )
+        reservation = app.state.run_quota_reservations.get(run_id)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if task_was_unstarted:
+            _settle_unstarted_stream_quota(
+                app.state.store,
+                user_id=auth.user_id,
+                reservation=reservation,
+            )
+        cancelled = app.state.store.cancel_run(user_id=auth.user_id, run_id=run_id)
+        if cancelled is None:
+            raise APIError(
+                status_code=status.HTTP_404_NOT_FOUND,
+                code="RUN_NOT_FOUND",
+                message="Run not found.",
+            )
+        return {"run_id": cancelled.id, "status": cancelled.status}
+
+    @app.post("/v1/runs/{run_id}/sse-ticket", status_code=status.HTTP_201_CREATED)
+    @app.post("/v1/runs/{run_id}/stream-ticket", status_code=status.HTTP_201_CREATED)
     async def issue_stream_ticket(
         run_id: str,
         auth: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
         ttl = app.state.timings.sse.ticket_ttl_seconds
         issued = app.state.store.issue_sse_ticket(
-            user_id=auth.user_id, run_id=run_id, ttl_seconds=ttl
+            user_id=auth.user_id, run_id=run_id, ttl_seconds=ttl,
+            session_id=auth.session_id,
         )
         if issued is None:
             raise APIError(
@@ -777,6 +1263,26 @@ def create_app(
         optional_auth: AuthContext | None = None
         if request.headers.get("authorization"):
             optional_auth = authenticate_request(request, app.state.settings)
+            if optional_auth.session_id is not None and not app.state.store.is_session_active(
+                user_id=optional_auth.user_id, session_id=optional_auth.session_id
+            ):
+                raise APIError(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    code="AUTH_SESSION_REVOKED",
+                    message="Authenticated session is no longer active.",
+                )
+
+        last_event_id: int | None = None
+        raw_last_id = request.headers.get("last-event-id")
+        if raw_last_id is not None and raw_last_id.strip():
+            try:
+                last_event_id = int(raw_last_id.strip())
+            except ValueError as exc:
+                raise APIError(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    code="INVALID_LAST_EVENT_ID",
+                    message="Last-Event-ID header must be an integer.",
+                ) from exc
 
         try:
             ticket = app.state.store.consume_sse_ticket(
@@ -796,18 +1302,6 @@ def create_app(
                 message="SSE ticket does not belong to authenticated caller.",
             )
 
-        last_event_id: int | None = None
-        raw_last_id = request.headers.get("last-event-id")
-        if raw_last_id is not None and raw_last_id.strip():
-            try:
-                last_event_id = int(raw_last_id.strip())
-            except ValueError as exc:
-                raise APIError(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    code="INVALID_LAST_EVENT_ID",
-                    message="Last-Event-ID header must be an integer.",
-                ) from exc
-
         sse_cfg = app.state.timings.sse
         heartbeat_interval = float(sse_cfg.heartbeat_interval_seconds)
         max_stream_seconds = float(sse_cfg.max_stream_duration_seconds)
@@ -818,6 +1312,10 @@ def create_app(
             last_heartbeat = started
 
             while True:
+                if ticket.session_id is not None and not app.state.store.is_session_active(
+                    user_id=ticket.user_id, session_id=ticket.session_id
+                ):
+                    break
                 events = app.state.store.list_run_events(
                     user_id=ticket.user_id,
                     run_id=run_id,

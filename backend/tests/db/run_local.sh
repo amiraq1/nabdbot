@@ -11,6 +11,7 @@ TEST_FILES=(
     "${TEST_DIR}/test_approvals_gateway.py"
     "${TEST_DIR}/test_audit_recovery.py"
     "${TEST_DIR}/test_approval_state_machine.py"
+    "${TEST_DIR}/test_production_api.py"
 )
 
 PG_IMAGE="${NABDBOT_PG_IMAGE:-postgres:16-alpine}"
@@ -105,15 +106,7 @@ if ! docker exec "${CONTAINER_NAME}" pg_isready -U "${PG_SUPERUSER}" -d "${PG_DB
 fi
 
 echo "[run_local] Applying migrations..."
-for sql_file in \
-    "${MIGRATIONS_DIR}/0001_roles.sql" \
-    "${MIGRATIONS_DIR}/0002_core_tables.sql" \
-    "${MIGRATIONS_DIR}/0003_rls.sql" \
-    "${MIGRATIONS_DIR}/0004_auth_sessions.sql" \
-    "${MIGRATIONS_DIR}/0005_approvals_gateway.sql" \
-    "${MIGRATIONS_DIR}/0006_audit_recovery.sql" \
-    "${MIGRATIONS_DIR}/0007_audit_hardening.sql" \
-    "${MIGRATIONS_DIR}/0008_outbox_hardening.sql"; do
+for sql_file in "${MIGRATIONS_DIR}"/[0-9][0-9][0-9][0-9]_*.sql; do
     docker exec -i "${CONTAINER_NAME}" \
         psql -v ON_ERROR_STOP=1 -U "${PG_SUPERUSER}" -d "${PG_DB}" < "${sql_file}"
 done

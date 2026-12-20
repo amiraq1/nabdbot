@@ -1,0 +1,792 @@
+"""PostgreSQL repository using nabdbot_app and transaction-local FORCE RLS context."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import hashlib
+import secrets
+from typing import Any, Iterator
+import uuid
+
+from app.core.config import Settings, validate_production_postgres_dsn
+from .memory_store import (
+    ConversationRecord,
+    MessageRecord,
+    RunEventRecord,
+    RunRecord,
+    SSETicketError,
+    SSETicketRecord,
+)
+
+
+class PostgresConfigurationError(RuntimeError):
+    """The configured connection does not meet the runtime database security contract."""
+
+
+class OIDCChallengeError(ValueError):
+    """An OIDC challenge could not be created or consumed."""
+
+
+class SessionLimitError(ValueError):
+    """The user has reached the configured concurrent session cap."""
+
+
+class PostgresStore:
+    """One short connection/transaction per repository operation; never uses owner credentials."""
+
+    def __init__(
+        self,
+        database_url: str | None,
+        *,
+        connect_timeout: int = 5,
+        require_tls: bool = False,
+    ) -> None:
+        self.database_url = database_url
+        self.connect_timeout = connect_timeout
+        self._require_tls = require_tls
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "PostgresStore":
+        return cls(settings.database_url, require_tls=settings.app_env == "production")
+
+    def enforce_production_tls(self) -> None:
+        """Validate the actual store DSN and keep future connections TLS-only."""
+        try:
+            validate_production_postgres_dsn(self.database_url)
+        except ValueError as exc:
+            raise PostgresConfigurationError(str(exc)) from exc
+        self._require_tls = True
+
+    def _connect(self):
+        if self._require_tls:
+            self.enforce_production_tls()
+        if not self.database_url:
+            raise PostgresConfigurationError("NABDBOT_DATABASE_URL is required")
+        try:
+            import psycopg
+        except ImportError as exc:  # pragma: no cover - requirements install gate
+            raise PostgresConfigurationError("psycopg is required for PostgreSQL mode") from exc
+        return psycopg.connect(self.database_url, connect_timeout=self.connect_timeout)
+
+    @contextmanager
+    def _transaction(self, *, user_id: str | None = None) -> Iterator[Any]:
+        with self._connect() as conn:
+            with conn.transaction():
+                conn.execute("SET LOCAL ROLE nabdbot_app")
+                if user_id is not None:
+                    conn.execute(
+                        "SELECT set_config('app.current_user_id', %s, true)",
+                        (str(user_id),),
+                    )
+                yield conn
+
+    def verify_runtime_role(self) -> None:
+        """Fail startup unless the login is non-privileged and can assume nabdbot_app."""
+        try:
+            with self._connect() as conn:
+                with conn.transaction():
+                    cur = conn.execute(
+                        """
+                        SELECT login.rolname, login.rolsuper, login.rolbypassrls,
+                               login.rolcreatedb, login.rolcreaterole,
+                               app.rolcanlogin, app.rolsuper, app.rolbypassrls,
+                               pg_has_role(session_user, 'nabdbot_app', 'member'),
+                               pg_has_role(session_user, 'nabdbot_owner', 'member')
+                        FROM pg_catalog.pg_roles AS login
+                        CROSS JOIN pg_catalog.pg_roles AS app
+                        WHERE login.rolname = session_user AND app.rolname = 'nabdbot_app'
+                        """
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        raise PostgresConfigurationError("Database runtime roles are missing")
+                    if (
+                        row[1] or row[2] or row[3] or row[4]
+                        or row[5] or row[6] or row[7]
+                        or not row[8] or row[9]
+                    ):
+                        raise PostgresConfigurationError(
+                            "Database login must be a non-privileged member of nabdbot_app, "
+                            "not nabdbot_owner, superuser, or BYPASSRLS"
+                        )
+                    conn.execute("SET LOCAL ROLE nabdbot_app")
+                    active_role = conn.execute("SELECT current_user").fetchone()[0]
+                    if active_role != "nabdbot_app":
+                        raise PostgresConfigurationError("Could not assume nabdbot_app role")
+        except PostgresConfigurationError:
+            raise
+        except Exception as exc:
+            raise PostgresConfigurationError("PostgreSQL role validation failed") from exc
+
+    def is_session_active(self, *, user_id: str, session_id: str) -> bool:
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM public.sessions
+                WHERE id = %s AND user_id = %s AND revoked_at IS NULL
+                  AND absolute_expires_at > now()
+                """,
+                (session_id, user_id),
+            ).fetchone()
+            return row is not None
+
+    # ------------------------------------------------------------------
+    # Conversations, messages, and runs
+    # ------------------------------------------------------------------
+
+    def create_conversation(
+        self, *, user_id: str, title: str, default_mode: str
+    ) -> ConversationRecord:
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                INSERT INTO public.conversations (user_id, title, default_mode)
+                VALUES (%s, %s, %s)
+                RETURNING id, user_id, title, default_mode, created_at, updated_at
+                """,
+                (user_id, title, default_mode),
+            ).fetchone()
+        return ConversationRecord(str(row[0]), str(row[1]), row[2] or "", row[3], row[4], row[5])
+
+    def list_conversations(self, *, user_id: str, limit: int = 20) -> list[ConversationRecord]:
+        with self._transaction(user_id=user_id) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, user_id, title, default_mode, created_at, updated_at
+                FROM public.conversations
+                WHERE user_id = %s AND deleted_at IS NULL
+                ORDER BY updated_at DESC LIMIT %s
+                """,
+                (user_id, limit),
+            ).fetchall()
+        return [ConversationRecord(str(r[0]), str(r[1]), r[2] or "", r[3], r[4], r[5]) for r in rows]
+
+    def get_conversation(self, *, user_id: str, conversation_id: str) -> ConversationRecord | None:
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                SELECT id, user_id, title, default_mode, created_at, updated_at
+                FROM public.conversations
+                WHERE id = %s AND user_id = %s AND deleted_at IS NULL
+                """,
+                (conversation_id, user_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return ConversationRecord(str(row[0]), str(row[1]), row[2] or "", row[3], row[4], row[5])
+
+    def delete_conversation(self, *, user_id: str, conversation_id: str) -> bool:
+        with self._transaction(user_id=user_id) as conn:
+            cur = conn.execute(
+                """
+                UPDATE public.conversations SET deleted_at = now(), updated_at = now()
+                WHERE id = %s AND user_id = %s AND deleted_at IS NULL
+                """,
+                (conversation_id, user_id),
+            )
+            return cur.rowcount == 1
+
+    def add_message(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        role: str,
+        mode: str,
+        content: str,
+        run_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> MessageRecord | None:
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                INSERT INTO public.messages (
+                    conversation_id, user_id, role, mode, content, run_id, provider, model
+                )
+                SELECT c.id, c.user_id, %s, %s, %s, %s, %s, %s
+                FROM public.conversations AS c
+                WHERE c.id = %s AND c.user_id = %s AND c.deleted_at IS NULL
+                RETURNING id, conversation_id, user_id, role, mode, content, run_id,
+                          provider, model, created_at
+                """,
+                (role, mode, content, run_id, provider, model, conversation_id, user_id),
+            ).fetchone()
+            if row is not None:
+                conn.execute(
+                    "UPDATE public.conversations SET updated_at = now() WHERE id = %s AND user_id = %s",
+                    (conversation_id, user_id),
+                )
+        if row is None:
+            return None
+        return MessageRecord(
+            str(row[0]), str(row[1]), str(row[2]), row[3], row[4], row[5],
+            str(row[6]) if row[6] else None, row[7], row[8], row[9]
+        )
+
+    def list_messages(
+        self, *, user_id: str, conversation_id: str, limit: int = 50
+    ) -> list[MessageRecord] | None:
+        with self._transaction(user_id=user_id) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM public.conversations WHERE id = %s AND user_id = %s AND deleted_at IS NULL",
+                (conversation_id, user_id),
+            ).fetchone()
+            if exists is None:
+                return None
+            rows = conn.execute(
+                """
+                SELECT id, conversation_id, user_id, role, mode, content, run_id,
+                       provider, model, created_at
+                FROM public.messages WHERE conversation_id = %s AND user_id = %s
+                ORDER BY created_at DESC, id DESC LIMIT %s
+                """,
+                (conversation_id, user_id, limit),
+            ).fetchall()
+        rows.reverse()
+        return [
+            MessageRecord(
+                str(r[0]), str(r[1]), str(r[2]), r[3], r[4], r[5],
+                str(r[6]) if r[6] else None, r[7], r[8], r[9]
+            )
+            for r in rows
+        ]
+
+    def create_run(self, *, user_id: str, conversation_id: str, mode: str) -> RunRecord | None:
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                INSERT INTO public.agent_runs (conversation_id, user_id, mode, status)
+                SELECT id, user_id, %s, 'queued' FROM public.conversations
+                WHERE id = %s AND user_id = %s AND deleted_at IS NULL
+                RETURNING id, conversation_id, user_id, mode, status, provider, model,
+                          error_code, created_at, finished_at
+                """,
+                (mode, conversation_id, user_id),
+            ).fetchone()
+        return self._run_record(row) if row else None
+
+    def get_run(self, *, user_id: str, run_id: str) -> RunRecord | None:
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                SELECT id, conversation_id, user_id, mode, status, provider, model,
+                       error_code, created_at, finished_at
+                FROM public.agent_runs WHERE id = %s AND user_id = %s
+                """,
+                (run_id, user_id),
+            ).fetchone()
+        return self._run_record(row) if row else None
+
+    def update_run(
+        self,
+        *,
+        user_id: str,
+        run_id: str,
+        status: str,
+        provider: str | None = None,
+        model: str | None = None,
+        error_code: str | None = None,
+        finished: bool = False,
+    ) -> RunRecord | None:
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                UPDATE public.agent_runs
+                SET status = %s,
+                    provider = COALESCE(%s, provider),
+                    model = COALESCE(%s, model),
+                    error_code = COALESCE(%s, error_code),
+                    finished_at = CASE WHEN %s THEN now() ELSE finished_at END
+                WHERE id = %s AND user_id = %s
+                RETURNING id, conversation_id, user_id, mode, status, provider, model,
+                          error_code, created_at, finished_at
+                """,
+                (status, provider, model, error_code, finished, run_id, user_id),
+            ).fetchone()
+        return self._run_record(row) if row else None
+
+    def cancel_run(self, *, user_id: str, run_id: str) -> RunRecord | None:
+        from psycopg.types.json import Jsonb
+
+        terminal_statuses = {"completed", "failed", "cancelled", "timed_out"}
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                SELECT id, conversation_id, user_id, mode, status, provider, model,
+                       error_code, created_at, finished_at
+                FROM public.agent_runs
+                WHERE id = %s AND user_id = %s
+                FOR UPDATE
+                """,
+                (run_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            if row[4] not in terminal_statuses:
+                row = conn.execute(
+                    """
+                    UPDATE public.agent_runs
+                    SET status = 'cancelled', error_code = 'RUN_CANCELLED', finished_at = now()
+                    WHERE id = %s AND user_id = %s
+                    RETURNING id, conversation_id, user_id, mode, status, provider, model,
+                              error_code, created_at, finished_at
+                    """,
+                    (run_id, user_id),
+                ).fetchone()
+                conn.execute(
+                    """
+                    INSERT INTO public.run_events (run_id, user_id, event_type, payload)
+                    VALUES (%s, %s, 'run.cancelled', %s)
+                    """,
+                    (run_id, user_id, Jsonb({
+                        "run_id": run_id, "status": "cancelled", "code": "RUN_CANCELLED"
+                    })),
+                )
+            if row[4] == "cancelled":
+                conn.execute(
+                    """
+                    UPDATE public.sse_tickets SET consumed_at = now()
+                    WHERE run_id = %s AND user_id = %s AND consumed_at IS NULL
+                    """,
+                    (run_id, user_id),
+                )
+        return self._run_record(row)
+
+    @staticmethod
+    def _run_record(row: tuple[Any, ...]) -> RunRecord:
+        return RunRecord(
+            str(row[0]), str(row[1]), str(row[2]), row[3], row[4], row[5], row[6],
+            row[7], row[8], row[9]
+        )
+
+    def append_run_event(
+        self, *, user_id: str, run_id: str, event_type: str, payload: dict[str, Any]
+    ) -> RunEventRecord | None:
+        from psycopg.types.json import Jsonb
+
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                INSERT INTO public.run_events (run_id, user_id, event_type, payload)
+                SELECT id, user_id, %s, %s FROM public.agent_runs
+                WHERE id = %s AND user_id = %s
+                RETURNING id, run_id, user_id, event_type, payload, created_at
+                """,
+                (event_type, Jsonb(payload), run_id, user_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return RunEventRecord(int(row[0]), str(row[1]), str(row[2]), row[3], row[4], row[5])
+
+    def list_run_events(
+        self, *, user_id: str, run_id: str, after_event_id: int | None = None
+    ) -> list[RunEventRecord] | None:
+        with self._transaction(user_id=user_id) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM public.agent_runs WHERE id = %s AND user_id = %s",
+                (run_id, user_id),
+            ).fetchone()
+            if exists is None:
+                return None
+            if after_event_id is None:
+                rows = conn.execute(
+                    """
+                    SELECT id, run_id, user_id, event_type, payload, created_at
+                    FROM public.run_events WHERE run_id = %s AND user_id = %s ORDER BY id
+                    """,
+                    (run_id, user_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, run_id, user_id, event_type, payload, created_at
+                    FROM public.run_events
+                    WHERE run_id = %s AND user_id = %s AND id > %s ORDER BY id
+                    """,
+                    (run_id, user_id, after_event_id),
+                ).fetchall()
+        return [RunEventRecord(int(r[0]), str(r[1]), str(r[2]), r[3], r[4], r[5]) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Persistent single-use SSE tickets
+    # ------------------------------------------------------------------
+
+    def issue_sse_ticket(
+        self, *, user_id: str, run_id: str, ttl_seconds: int = 30,
+        session_id: str | None = None,
+    ) -> tuple[str, datetime] | None:
+        if session_id is None:
+            raise PostgresConfigurationError("A live authenticated session is required for SSE tickets")
+        raw_ticket = secrets.token_urlsafe(32)
+        ticket_hash = hashlib.sha256(raw_ticket.encode("utf-8")).hexdigest()
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                INSERT INTO public.sse_tickets (ticket_hash, run_id, user_id, session_id, expires_at)
+                SELECT %s, r.id, r.user_id, s.id, now() + (%s * interval '1 second')
+                FROM public.agent_runs AS r
+                JOIN public.sessions AS s ON s.id = %s AND s.user_id = r.user_id
+                WHERE r.id = %s AND r.user_id = %s
+                  AND r.status <> 'cancelled'
+                  AND s.revoked_at IS NULL AND s.absolute_expires_at > now()
+                RETURNING expires_at
+                """,
+                (ticket_hash, ttl_seconds, session_id, run_id, user_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return raw_ticket, row[0]
+
+    def consume_sse_ticket(self, *, raw_ticket: str, run_id: str) -> SSETicketRecord:
+        ticket_hash = hashlib.sha256(raw_ticket.encode("utf-8")).hexdigest()
+        with self._transaction() as conn:
+            conn.execute("SELECT set_config('app.sse_ticket_hash', %s, true)", (ticket_hash,))
+            row = conn.execute(
+                """
+                SELECT ticket_hash, run_id, user_id, expires_at, consumed_at, session_id
+                FROM public.sse_tickets WHERE ticket_hash = %s
+                """,
+                (ticket_hash,),
+            ).fetchone()
+            if row is None:
+                raise SSETicketError("TICKET_INVALID_OR_REUSED", "SSE ticket is invalid or unknown.")
+            ticket_user_id = str(row[2])
+            if str(row[1]) != str(run_id):
+                raise SSETicketError("TICKET_RUN_MISMATCH", "SSE ticket is not valid for this run.")
+            if row[4] is not None:
+                raise SSETicketError("TICKET_INVALID_OR_REUSED", "SSE ticket has already been consumed.")
+            if row[3] <= datetime.now(timezone.utc):
+                raise SSETicketError("TICKET_EXPIRED", "SSE ticket has expired.")
+            conn.execute("SELECT set_config('app.sse_ticket_hash', '', true)")
+            conn.execute("SELECT set_config('app.current_user_id', %s, true)", (ticket_user_id,))
+            run_status = conn.execute(
+                "SELECT status FROM public.agent_runs WHERE id = %s AND user_id = %s",
+                (run_id, ticket_user_id),
+            ).fetchone()
+            if run_status is None or run_status[0] == "cancelled":
+                raise SSETicketError("TICKET_RUN_CANCELLED", "The run is no longer available for streaming.")
+            active_session = conn.execute(
+                """
+                SELECT 1 FROM public.sessions
+                WHERE id = %s AND user_id = %s AND revoked_at IS NULL
+                  AND absolute_expires_at > now()
+                """,
+                (str(row[5]), ticket_user_id),
+            ).fetchone()
+            if active_session is None:
+                raise SSETicketError("TICKET_SESSION_REVOKED", "SSE ticket session is no longer active.")
+            consumed = conn.execute(
+                """
+                UPDATE public.sse_tickets SET consumed_at = now()
+                WHERE ticket_hash = %s AND run_id = %s AND user_id = %s
+                  AND consumed_at IS NULL AND expires_at > now()
+                RETURNING consumed_at
+                """,
+                (ticket_hash, run_id, ticket_user_id),
+            ).fetchone()
+            if consumed is None:
+                raise SSETicketError("TICKET_INVALID_OR_REUSED", "SSE ticket has already been consumed or expired.")
+        return SSETicketRecord(ticket_hash, str(row[1]), ticket_user_id, row[3], True, str(row[5]))
+
+    # ------------------------------------------------------------------
+    # OIDC challenges, identity/session creation, refresh, and logout
+    # ------------------------------------------------------------------
+
+    def create_oidc_challenge(
+        self, *, state_hash: str, nonce_hash: str, code_challenge: str,
+        redirect_uri: str, ttl_seconds: int
+    ) -> datetime:
+        with self._transaction() as conn:
+            conn.execute("SELECT set_config('app.oidc_state_hash', %s, true)", (state_hash,))
+            row = conn.execute(
+                """
+                INSERT INTO public.oidc_auth_challenges (
+                    state_hash, nonce_hash, code_challenge, redirect_uri, expires_at
+                ) VALUES (%s, %s, %s, %s, now() + (%s * interval '1 second'))
+                RETURNING expires_at
+                """,
+                (state_hash, nonce_hash, code_challenge, redirect_uri, ttl_seconds),
+            ).fetchone()
+        return row[0]
+
+    def consume_oidc_challenge(self, *, state_hash: str) -> dict[str, Any]:
+        with self._transaction() as conn:
+            conn.execute("SELECT set_config('app.oidc_state_hash', %s, true)", (state_hash,))
+            existing = conn.execute(
+                "SELECT code_challenge FROM public.oidc_auth_challenges WHERE state_hash = %s",
+                (state_hash,),
+            ).fetchone()
+            cur = conn.execute(
+                """
+                SELECT challenge_id, nonce_hash, code_verifier_hash, redirect_uri, status
+                FROM public.consume_oidc_challenge(%s)
+                """,
+                (state_hash,),
+            )
+            row = cur.fetchone()
+        if row is None or row[4] != "consumed" or existing is None:
+            raise OIDCChallengeError("OIDC state is invalid, expired, or already consumed")
+        if not existing[0]:
+            raise OIDCChallengeError("OIDC PKCE challenge is missing")
+        return {
+            "challenge_id": str(row[0]),
+            "nonce_hash": str(row[1]).strip(),
+            "redirect_uri": row[3],
+            "code_challenge": str(existing[0]).strip(),
+        }
+
+    def create_oidc_session(
+        self,
+        *,
+        provider_subject: str,
+        email: str,
+        display_name: str | None,
+        device_id: str | None,
+        max_sessions: int,
+        refresh_token_ttl_days: int,
+    ) -> dict[str, Any]:
+        user_id = str(uuid.uuid4())
+        session_id = str(uuid.uuid4())
+        raw_refresh = secrets.token_urlsafe(48)
+        refresh_hash = hashlib.sha256(raw_refresh.encode("utf-8")).hexdigest()
+        with self._transaction() as conn:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                ("google:" + provider_subject,),
+            )
+            conn.execute("SELECT set_config('app.oidc_provider', 'google', true)")
+            conn.execute(
+                "SELECT set_config('app.oidc_provider_subject', %s, true)",
+                (provider_subject,),
+            )
+            found = conn.execute(
+                "SELECT user_id FROM public.identities WHERE provider = 'google' AND provider_subject = %s",
+                (provider_subject,),
+            ).fetchone()
+            conn.execute("SELECT set_config('app.oidc_provider', '', true)")
+            conn.execute("SELECT set_config('app.oidc_provider_subject', '', true)")
+            if found:
+                user_id = str(found[0])
+            conn.execute("SELECT set_config('app.current_user_id', %s, true)", (user_id,))
+            if not found:
+                conn.execute(
+                    """
+                    INSERT INTO public.users (id, primary_email, display_name, preferred_locale, status)
+                    VALUES (%s, %s, %s, 'en', 'active')
+                    """,
+                    (user_id, email, display_name),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO public.identities (user_id, provider, provider_subject, email_verified)
+                    VALUES (%s, 'google', %s, true)
+                    """,
+                    (user_id, provider_subject),
+                )
+            active = conn.execute(
+                """
+                SELECT count(*) FROM public.sessions
+                WHERE user_id = %s AND revoked_at IS NULL AND absolute_expires_at > now()
+                """,
+                (user_id,),
+            ).fetchone()[0]
+            if active >= max_sessions:
+                raise SessionLimitError("Maximum active session count reached")
+            session = conn.execute(
+                """
+                INSERT INTO public.sessions (id, user_id, device_id, absolute_expires_at)
+                VALUES (%s, %s, %s, now() + interval '30 days')
+                RETURNING absolute_expires_at
+                """,
+                (session_id, user_id, device_id),
+            ).fetchone()
+            refresh_expiry = conn.execute(
+                "SELECT LEAST(now() + (%s * interval '1 day'), %s)",
+                (refresh_token_ttl_days, session[0]),
+            ).fetchone()[0]
+            conn.execute(
+                """
+                INSERT INTO public.refresh_tokens (session_id, user_id, token_hash, expires_at)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (session_id, user_id, refresh_hash, refresh_expiry),
+            )
+        return {
+            "user_id": user_id,
+            "session_id": session_id,
+            "refresh_token": raw_refresh,
+            "refresh_expires_at": refresh_expiry,
+        }
+
+    def rotate_refresh_token(self, *, raw_refresh_token: str, ttl_days: int) -> dict[str, Any]:
+        old_hash = hashlib.sha256(raw_refresh_token.encode("utf-8")).hexdigest()
+        new_refresh = secrets.token_urlsafe(48)
+        new_hash = hashlib.sha256(new_refresh.encode("utf-8")).hexdigest()
+        with self._transaction() as conn:
+            conn.execute("SELECT set_config('app.refresh_token_hash', %s, true)", (old_hash,))
+            resolved = conn.execute(
+                "SELECT user_id FROM public.refresh_tokens WHERE token_hash = %s",
+                (old_hash,),
+            ).fetchone()
+            if resolved is None:
+                return {"status": "token_not_found"}
+            user_id = str(resolved[0])
+            conn.execute("SELECT set_config('app.refresh_token_hash', '', true)")
+            conn.execute("SELECT set_config('app.current_user_id', %s, true)", (user_id,))
+            row = conn.execute(
+                """
+                SELECT status, new_token_id, session_id, family_id, user_id, expires_at
+                FROM public.rotate_refresh_token(%s, %s, now() + (%s * interval '1 day'))
+                """,
+                (old_hash, new_hash, ttl_days),
+            ).fetchone()
+            result = {
+                "status": row[0],
+                "session_id": str(row[2]) if row[2] else None,
+                "user_id": str(row[4]) if row[4] else user_id,
+                "refresh_expires_at": row[5],
+            }
+            if row[0] == "rotated":
+                result["refresh_token"] = new_refresh
+        return result
+
+    def revoke_session(self, *, user_id: str, session_id: str) -> bool:
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute("SELECT public.revoke_session(%s)", (session_id,)).fetchone()
+            if row[0]:
+                conn.execute(
+                    "UPDATE public.sse_tickets SET consumed_at = now() "
+                    "WHERE session_id = %s AND user_id = %s AND consumed_at IS NULL",
+                    (session_id, user_id),
+                )
+            return bool(row[0])
+
+    def revoke_refresh_token_session(
+        self, *, raw_refresh_token: str, all_sessions: bool = False
+    ) -> bool:
+        """Revoke the session presented by a live refresh token, or every user session."""
+        token_hash = hashlib.sha256(raw_refresh_token.encode("utf-8")).hexdigest()
+        with self._transaction() as conn:
+            conn.execute("SELECT set_config('app.refresh_token_hash', %s, true)", (token_hash,))
+            token = conn.execute(
+                """
+                SELECT user_id, session_id FROM public.refresh_tokens
+                WHERE token_hash = %s AND used_at IS NULL AND revoked_at IS NULL
+                  AND expires_at > now()
+                """,
+                (token_hash,),
+            ).fetchone()
+            if token is None:
+                return False
+
+            user_id, presented_session_id = str(token[0]), token[1]
+            conn.execute("SELECT set_config('app.refresh_token_hash', '', true)")
+            conn.execute("SELECT set_config('app.current_user_id', %s, true)", (user_id,))
+            active = conn.execute(
+                """
+                SELECT 1 FROM public.sessions
+                WHERE id = %s AND user_id = %s AND revoked_at IS NULL
+                  AND absolute_expires_at > now()
+                """,
+                (presented_session_id, user_id),
+            ).fetchone()
+            if active is None:
+                return False
+
+            if all_sessions:
+                sessions = conn.execute(
+                    """
+                    SELECT id FROM public.sessions
+                    WHERE user_id = %s AND revoked_at IS NULL
+                    ORDER BY id FOR UPDATE
+                    """,
+                    (user_id,),
+                ).fetchall()
+                session_ids = [row[0] for row in sessions]
+            else:
+                session_ids = [presented_session_id]
+
+            revoked = False
+            for session_id in session_ids:
+                result = conn.execute(
+                    "SELECT public.revoke_session(%s)", (session_id,)
+                ).fetchone()
+                revoked = bool(result[0]) or revoked
+
+            if all_sessions:
+                conn.execute(
+                    "UPDATE public.sse_tickets SET consumed_at = now() "
+                    "WHERE user_id = %s AND consumed_at IS NULL",
+                    (user_id,),
+                )
+            elif revoked:
+                conn.execute(
+                    "UPDATE public.sse_tickets SET consumed_at = now() "
+                    "WHERE session_id = %s AND user_id = %s AND consumed_at IS NULL",
+                    (presented_session_id, user_id),
+                )
+            return revoked
+
+    # ------------------------------------------------------------------
+    # Atomic provider quota reservations and settlement
+    # ------------------------------------------------------------------
+
+    def reserve_model_quota(
+        self, *, user_id: str, provider: str, model: str, estimated_tokens: int,
+        allow_paid_fallback: bool = False
+    ) -> dict[str, Any]:
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                SELECT allowed, status, reason, minute_window_start, day_window_start,
+                       minute_requests_used, minute_requests_limit,
+                       minute_tokens_used, minute_tokens_limit,
+                       day_requests_used, day_requests_limit, day_tokens_used, day_tokens_limit
+                FROM public.reserve_model_quota(%s, %s, %s, %s)
+                """,
+                (provider, model, estimated_tokens, allow_paid_fallback),
+            ).fetchone()
+        keys = (
+            "allowed", "status", "reason", "minute_window_start", "day_window_start",
+            "minute_requests_used", "minute_requests_limit", "minute_tokens_used",
+            "minute_tokens_limit", "day_requests_used", "day_requests_limit",
+            "day_tokens_used", "day_tokens_limit"
+        )
+        return dict(zip(keys, row, strict=True))
+
+    def settle_model_quota(
+        self, *, user_id: str, provider: str, model: str, estimated_tokens: int,
+        actual_tokens: int, minute_window_start: datetime, day_window_start: datetime
+    ) -> dict[str, Any]:
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                SELECT settled, minute_tokens_used, day_tokens_used
+                FROM public.settle_model_quota(%s, %s, %s, %s, %s, %s)
+                """,
+                (provider, model, estimated_tokens, actual_tokens, minute_window_start, day_window_start),
+            ).fetchone()
+        return {"settled": row[0], "minute_tokens_used": row[1], "day_tokens_used": row[2]}
+
+    def list_approvals(self, *, user_id: str, status: str = "pending") -> list[dict[str, Any]]:
+        with self._transaction(user_id=user_id) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, run_id, status, tool_name, destination, summary_json,
+                       expires_at, created_at, decided_at
+                FROM public.approvals WHERE user_id = %s AND status = %s
+                ORDER BY created_at DESC LIMIT 100
+                """,
+                (user_id, status),
+            ).fetchall()
+        return [
+            {
+                "id": str(r[0]), "run_id": str(r[1]), "status": r[2],
+                "tool_name": r[3], "destination": r[4], "summary": r[5],
+                "expires_at": r[6].isoformat(), "created_at": r[7].isoformat(),
+                "decided_at": r[8].isoformat() if r[8] else None,
+            }
+            for r in rows
+        ]

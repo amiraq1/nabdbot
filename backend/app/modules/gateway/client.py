@@ -59,6 +59,48 @@ class GatewayStreamDelta:
 GatewayStreamItem = GatewayStreamDelta | GatewayResult
 
 
+async def _iter_bounded_sse_lines(
+    response: httpx.Response, *, byte_counter: list[int], max_bytes: int
+) -> AsyncIterator[str]:
+    """Yield SSE lines while bounding decoded response bytes across retry attempts."""
+    pending = bytearray()
+    async for chunk in response.aiter_bytes():
+        byte_counter[0] += len(chunk)
+        if byte_counter[0] > max_bytes:
+            raise GatewayError(
+                "GATEWAY_STREAM_TOO_LARGE",
+                "Upstream stream exceeded the configured output byte limit.",
+                status_code=502,
+                retryable=False,
+            )
+        pending.extend(chunk)
+        while True:
+            newline = pending.find(b"\n")
+            if newline < 0:
+                break
+            raw_line = bytes(pending[:newline])
+            del pending[: newline + 1]
+            try:
+                yield raw_line.rstrip(b"\r").decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise GatewayError(
+                    "GATEWAY_INVALID_RESPONSE",
+                    "Upstream stream contained invalid UTF-8.",
+                    status_code=502,
+                    retryable=False,
+                ) from exc
+    if pending:
+        try:
+            yield bytes(pending).rstrip(b"\r").decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise GatewayError(
+                "GATEWAY_INVALID_RESPONSE",
+                "Upstream stream contained invalid UTF-8.",
+                status_code=502,
+                retryable=False,
+            ) from exc
+
+
 class ModelGatewayProtocol(Protocol):
     async def generate_chat_reply(
         self,
@@ -136,12 +178,23 @@ class ModelGateway:
             async for item in self._dev_echo_stream(messages=messages, mode=mode):
                 yield item
             return
-        async for item in self._stream_nomask(
-            messages=messages,
-            request_id=request_id,
-            api_key=effective_key,
-        ):
-            yield item
+        try:
+            async with asyncio.timeout(
+                float(self._timings.model_gateway.total_stream_timeout_seconds)
+            ):
+                async for item in self._stream_nomask(
+                    messages=messages,
+                    request_id=request_id,
+                    api_key=effective_key,
+                ):
+                    yield item
+        except TimeoutError as exc:
+            raise GatewayError(
+                "GATEWAY_STREAM_TIMEOUT",
+                "Upstream stream exceeded the configured total deadline.",
+                status_code=504,
+                retryable=False,
+            ) from exc
 
     async def _dev_echo_stream(
         self, *, messages: list[dict[str, str]], mode: str
@@ -314,6 +367,7 @@ class ModelGateway:
         }
 
         last_exc: GatewayError | None = None
+        byte_counter = [0]
         async with httpx.AsyncClient(
             timeout=timeout,
             transport=self._transport,
@@ -345,7 +399,11 @@ class ModelGateway:
                             usage: dict[str, int] = {}
                             model_name: str | None = None
                             saw_done = False
-                            async for line in response.aiter_lines():
+                            async for line in _iter_bounded_sse_lines(
+                                response,
+                                byte_counter=byte_counter,
+                                max_bytes=gateway_cfg.max_stream_output_bytes,
+                            ):
                                 if not line or not line.startswith("data:"):
                                     continue
                                 raw = line[5:].strip()

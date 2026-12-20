@@ -120,6 +120,8 @@
       "additionalProperties": false,
       "required": [
         "request_timeout_seconds",
+        "total_stream_timeout_seconds",
+        "max_stream_output_bytes",
         "max_retries",
         "retry_delays_seconds",
         "allow_paid_fallback"
@@ -129,6 +131,16 @@
           "type": "integer",
           "minimum": 10,
           "maximum": 60
+        },
+        "total_stream_timeout_seconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 600
+        },
+        "max_stream_output_bytes": {
+          "type": "integer",
+          "minimum": 65536,
+          "maximum": 4194304
         },
         "max_retries": {
           "type": "integer",

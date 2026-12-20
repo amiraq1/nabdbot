@@ -1,17 +1,24 @@
-"""Environment configuration loader for Nabdbot backend (Slice 1 dev)."""
+"""Validated runtime configuration for Nabdbot backend."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 from typing import Mapping
+from urllib.parse import parse_qsl, urlparse
 
 DEFAULT_NOMASK_MODEL = "solar-mini-4-5"
 DEFAULT_NOMASK_BASE_URL = "https://api.nomask.ai/v1"
 DEFAULT_DEV_USER_ID = "00000000-0000-4000-8000-000000000001"
+DEFAULT_GOOGLE_ISSUER = "https://accounts.google.com"
+DEFAULT_GOOGLE_JWKS_URI = "https://www.googleapis.com/oauth2/v3/certs"
+DEFAULT_GOOGLE_AUTHORIZATION_URI = "https://accounts.google.com/o/oauth2/v2/auth"
+DEFAULT_GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_ALLOWED_ENVS = frozenset({"production", "development", "test"})
 
 
 def _repo_root() -> Path:
@@ -32,15 +39,73 @@ def _parse_bool_flag(value: str | None) -> bool:
     return value.strip().lower() in _TRUE_VALUES
 
 
+def _parse_redirect_uris(value: str | None) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    return tuple(dict.fromkeys(item.strip() for item in value.split(",") if item.strip()))
+
+
+_PRODUCTION_POSTGRES_SSLMODES = frozenset({"require", "verify-ca", "verify-full"})
+_WEAK_JWT_PLACEHOLDERS = (
+    "changeme",
+    "secret",
+    "password",
+    "example",
+    "default",
+    "devtoken",
+)
+
+
+def validate_production_postgres_dsn(database_url: str | None) -> None:
+    """Require an explicit encrypted PostgreSQL transport in production."""
+    if not database_url:
+        raise ValueError("NABDBOT_DATABASE_URL is required")
+    parsed = urlparse(database_url)
+    if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
+        raise ValueError("NABDBOT_DATABASE_URL must be a PostgreSQL DSN")
+    sslmodes = [
+        value.strip().lower()
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key.casefold() == "sslmode"
+    ]
+    if len(sslmodes) != 1 or sslmodes[0] not in _PRODUCTION_POSTGRES_SSLMODES:
+        raise ValueError(
+            "NABDBOT_DATABASE_URL must set sslmode to require, verify-ca, or verify-full in production"
+        )
+
+
+def _is_strong_production_jwt_secret(secret: str) -> bool:
+    if len(secret) < 32:
+        return False
+    normalized = "".join(char for char in secret.casefold() if char.isalnum())
+    if any(placeholder in normalized for placeholder in _WEAK_JWT_PLACEHOLDERS):
+        return False
+
+    counts: dict[str, int] = {}
+    for char in secret:
+        counts[char] = counts.get(char, 0) + 1
+    if len(counts) < 12:
+        return False
+    entropy = -sum(
+        (count / len(secret)) * math.log2(count / len(secret))
+        for count in counts.values()
+    )
+    if entropy < 3.5:
+        return False
+
+    for alphabet in ("0123456789", "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+        if any(
+            sequence in secret or sequence[::-1] in secret
+            for start in range(len(alphabet) - 7)
+            for sequence in (alphabet[start : start + 8],)
+        ):
+            return False
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
-    """Runtime settings loaded from environment variables.
-
-    Auth note:
-        ``dev_bearer_token`` / ``allow_localhost_dev_no_auth`` are strictly for
-        this Slice 1 development build. Production authentication (Google OIDC
-        + PKCE with DB-backed sessions and atomic refresh rotation) is wired next.
-    """
+    """Runtime settings; production is the secure default."""
 
     nomask_api_key: str | None = None
     nomask_model: str = DEFAULT_NOMASK_MODEL
@@ -48,18 +113,67 @@ class Settings:
     dev_bearer_token: str | None = None
     allow_localhost_dev_no_auth: bool = False
     dev_user_id: str = DEFAULT_DEV_USER_ID
-    app_env: str = "development"
+    app_env: str = "production"
+    database_url: str | None = None
+    oidc_issuer: str = DEFAULT_GOOGLE_ISSUER
+    oidc_client_id: str | None = None
+    oidc_client_secret: str | None = None
+    oidc_jwks_uri: str = DEFAULT_GOOGLE_JWKS_URI
+    oidc_authorization_uri: str = DEFAULT_GOOGLE_AUTHORIZATION_URI
+    oidc_token_uri: str = DEFAULT_GOOGLE_TOKEN_URI
+    oidc_redirect_uris: tuple[str, ...] = ()
+    jwt_secret: str | None = None
+    jwt_issuer: str = "nabdbot-api"
+    jwt_audience: str = "nabdbot-client"
     timings_path: Path = _repo_root() / "config" / "timings.json"
 
     def __post_init__(self) -> None:
-        if (
-            self.app_env.strip().lower() == "production"
-            and self.allow_localhost_dev_no_auth
-            and not self.dev_bearer_token
-        ):
+        normalized = self.app_env.strip().lower()
+        if normalized not in _ALLOWED_ENVS:
+            raise ValueError("NABDBOT_ENV must be production, development, or test")
+        object.__setattr__(self, "app_env", normalized)
+        if self.database_url:
+            parsed = urlparse(self.database_url)
+            if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
+                raise ValueError("NABDBOT_DATABASE_URL must be a PostgreSQL DSN")
+
+    def validate_production(self) -> None:
+        """Fail startup unless production has its required database/auth/provider config."""
+        if self.app_env != "production":
+            return
+        required = {
+            "NABDBOT_DATABASE_URL": self.database_url,
+            "NABDBOT_OIDC_CLIENT_ID": self.oidc_client_id,
+            "NABDBOT_JWT_SECRET": self.jwt_secret,
+            "NOMASK_API_KEY": self.nomask_api_key,
+        }
+        missing = sorted(name for name, value in required.items() if not value)
+        if not self.oidc_redirect_uris:
+            missing.append("NABDBOT_OIDC_REDIRECT_URIS")
+        if missing:
+            raise ValueError("Missing required production configuration: " + ", ".join(missing))
+        if self.allow_localhost_dev_no_auth or self.dev_bearer_token:
+            raise ValueError("Development authentication settings are forbidden in production")
+        if len(self.jwt_secret or "") < 32:
+            raise ValueError("NABDBOT_JWT_SECRET must contain at least 32 characters")
+        if not _is_strong_production_jwt_secret(self.jwt_secret or ""):
             raise ValueError(
-                "NABDBOT_ALLOW_LOCALHOST_DEV cannot be enabled in production without auth"
+                "NABDBOT_JWT_SECRET must be high-entropy and must not contain a placeholder"
             )
+        validate_production_postgres_dsn(self.database_url)
+        provider_url = urlparse(self.nomask_base_url)
+        if provider_url.scheme != "https" or not provider_url.hostname:
+            raise ValueError("NOMASK_BASE_URL must be an HTTPS URL in production")
+        for name, uri in (
+            ("NABDBOT_OIDC_JWKS_URI", self.oidc_jwks_uri),
+            ("NABDBOT_OIDC_AUTHORIZATION_URI", self.oidc_authorization_uri),
+            ("NABDBOT_OIDC_TOKEN_URI", self.oidc_token_uri),
+        ):
+            parsed = urlparse(uri)
+            if parsed.scheme != "https" or not parsed.hostname:
+                raise ValueError(f"{name} must be an HTTPS URL")
+        if self.oidc_issuer not in {"https://accounts.google.com", "accounts.google.com"}:
+            raise ValueError("NABDBOT_OIDC_ISSUER must identify Google Accounts")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -72,20 +186,29 @@ class Settings:
         )
         return cls(
             nomask_api_key=_clean_optional(source.get("NOMASK_API_KEY")),
-            nomask_model=_clean_optional(source.get("NOMASK_MODEL"))
-            or DEFAULT_NOMASK_MODEL,
+            nomask_model=_clean_optional(source.get("NOMASK_MODEL")) or DEFAULT_NOMASK_MODEL,
             nomask_base_url=(
-                _clean_optional(source.get("NOMASK_BASE_URL"))
-                or DEFAULT_NOMASK_BASE_URL
+                _clean_optional(source.get("NOMASK_BASE_URL")) or DEFAULT_NOMASK_BASE_URL
             ).rstrip("/"),
             dev_bearer_token=_clean_optional(source.get("NABDBOT_DEV_TOKEN")),
             allow_localhost_dev_no_auth=_parse_bool_flag(
                 source.get("NABDBOT_ALLOW_LOCALHOST_DEV")
             ),
-            dev_user_id=_clean_optional(source.get("NABDBOT_DEV_USER_ID"))
-            or DEFAULT_DEV_USER_ID,
-            app_env=(
-                _clean_optional(source.get("NABDBOT_ENV")) or "development"
-            ).lower(),
+            dev_user_id=_clean_optional(source.get("NABDBOT_DEV_USER_ID")) or DEFAULT_DEV_USER_ID,
+            app_env=_clean_optional(source.get("NABDBOT_ENV")) or "production",
+            database_url=_clean_optional(source.get("NABDBOT_DATABASE_URL")),
+            oidc_issuer=_clean_optional(source.get("NABDBOT_OIDC_ISSUER")) or DEFAULT_GOOGLE_ISSUER,
+            oidc_client_id=_clean_optional(source.get("NABDBOT_OIDC_CLIENT_ID")),
+            oidc_client_secret=_clean_optional(source.get("NABDBOT_OIDC_CLIENT_SECRET")),
+            oidc_jwks_uri=_clean_optional(source.get("NABDBOT_OIDC_JWKS_URI")) or DEFAULT_GOOGLE_JWKS_URI,
+            oidc_authorization_uri=(
+                _clean_optional(source.get("NABDBOT_OIDC_AUTHORIZATION_URI"))
+                or DEFAULT_GOOGLE_AUTHORIZATION_URI
+            ),
+            oidc_token_uri=_clean_optional(source.get("NABDBOT_OIDC_TOKEN_URI")) or DEFAULT_GOOGLE_TOKEN_URI,
+            oidc_redirect_uris=_parse_redirect_uris(source.get("NABDBOT_OIDC_REDIRECT_URIS")),
+            jwt_secret=_clean_optional(source.get("NABDBOT_JWT_SECRET")),
+            jwt_issuer=_clean_optional(source.get("NABDBOT_JWT_ISSUER")) or "nabdbot-api",
+            jwt_audience=_clean_optional(source.get("NABDBOT_JWT_AUDIENCE")) or "nabdbot-client",
             timings_path=timings_path,
         )

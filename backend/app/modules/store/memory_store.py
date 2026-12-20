@@ -89,6 +89,7 @@ class SSETicketRecord:
     user_id: str
     expires_at: datetime
     consumed: bool = False
+    session_id: str | None = None
 
 
 class InMemoryStore:
@@ -313,6 +314,36 @@ class InMemoryStore:
                 finished_at=run.finished_at,
             )
 
+    def cancel_run(self, *, user_id: str, run_id: str) -> RunRecord | None:
+        now = self._clock()
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is None or run.user_id != user_id:
+                return None
+            if run.status not in {"completed", "failed", "cancelled", "timed_out"}:
+                run.status = "cancelled"
+                run.error_code = "RUN_CANCELLED"
+                run.finished_at = now
+                event = RunEventRecord(
+                    id=self._next_event_id,
+                    run_id=run_id,
+                    user_id=user_id,
+                    event_type="run.cancelled",
+                    payload={"run_id": run_id, "status": "cancelled", "code": "RUN_CANCELLED"},
+                    created_at=now,
+                )
+                self._next_event_id += 1
+                self._run_events.setdefault(run_id, []).append(event)
+            if run.status == "cancelled":
+                for ticket_hash, ticket in list(self._sse_tickets.items()):
+                    if ticket.run_id == run_id and ticket.user_id == user_id:
+                        del self._sse_tickets[ticket_hash]
+            return RunRecord(
+                id=run.id, conversation_id=run.conversation_id, user_id=run.user_id,
+                mode=run.mode, status=run.status, provider=run.provider, model=run.model,
+                error_code=run.error_code, created_at=run.created_at, finished_at=run.finished_at,
+            )
+
     def append_run_event(
         self,
         *,
@@ -355,7 +386,8 @@ class InMemoryStore:
     # ------------------------------------------------------------------
 
     def issue_sse_ticket(
-        self, *, user_id: str, run_id: str, ttl_seconds: int = 30
+        self, *, user_id: str, run_id: str, ttl_seconds: int = 30,
+        session_id: str | None = None,
     ) -> tuple[str, datetime] | None:
         now = self._clock()
         with self._lock:
@@ -372,6 +404,7 @@ class InMemoryStore:
                 user_id=user_id,
                 expires_at=expires_at,
                 consumed=False,
+                session_id=session_id,
             )
             return raw_ticket, expires_at
 
@@ -410,6 +443,7 @@ class InMemoryStore:
                 user_id=ticket.user_id,
                 expires_at=ticket.expires_at,
                 consumed=ticket.consumed,
+                session_id=ticket.session_id,
             )
 
     def _purge_expired_tickets_locked(self, now: datetime) -> None:
