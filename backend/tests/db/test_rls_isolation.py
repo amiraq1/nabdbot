@@ -571,7 +571,7 @@ def test_audit_log_immutability_and_idempotency_for_app_and_worker(
     env_var: str,
     seeded_tenants: dict[str, dict[str, uuid.UUID]],
 ) -> None:
-    """Direct INSERT/UPDATE/DELETE/TRUNCATE on audit_log are denied; app uses SECURITY DEFINER functions."""
+    """Direct audit DML is denied; app and worker use tenant-bound SECURITY DEFINER functions."""
     user_a = seeded_tenants["a"]
     idem_key = f"audit-pair-{uuid.uuid4()}"
     action_id = uuid.uuid4()
@@ -594,7 +594,41 @@ def test_audit_log_immutability_and_idempotency_for_app_and_worker(
                         (user_a["user_id"], user_a["run_id"], action_id, idem_key),
                     )
 
-        if env_var == "NABDBOT_TEST_APP_DSN":
+        # Both roles may call the definer functions only with tenant context.
+        with pytest.raises(pg_errors.InsufficientPrivilege):
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT * FROM public.record_audit_intent(%s, 'worker', 'web_fetch', 'tool')",
+                        (corr_id,),
+                    )
+        with conn.transaction():
+            with conn.cursor() as cur:
+                _set_local_user(cur, user_a["user_id"])
+                cur.execute(
+                    """
+                    SELECT audit_id
+                    FROM public.record_audit_intent(
+                        %s, 'worker', 'web_fetch', 'tool', NULL, %s, %s, %s
+                    )
+                    """,
+                    (corr_id, user_a["run_id"], action_id, idem_key),
+                )
+                intent_id = cur.fetchone()[0]
+                cur.execute(
+                    """
+                    SELECT audit_id
+                    FROM public.record_audit_outcome(
+                        %s, 'success', 'outcome', 'worker', 'web_fetch', 'tool', NULL, %s, %s, %s
+                    )
+                    """,
+                    (corr_id, user_a["run_id"], action_id, idem_key),
+                )
+                outcome_id = cur.fetchone()[0]
+                assert outcome_id > intent_id
+
+        # Duplicate intent for the same idempotency key is rejected for either role.
+        with pytest.raises(pg_errors.UniqueViolation):
             with conn.transaction():
                 with conn.cursor() as cur:
                     _set_local_user(cur, user_a["user_id"])
@@ -605,51 +639,8 @@ def test_audit_log_immutability_and_idempotency_for_app_and_worker(
                             %s, 'worker', 'web_fetch', 'tool', NULL, %s, %s, %s
                         )
                         """,
-                        (corr_id, user_a["run_id"], action_id, idem_key),
+                        (uuid.uuid4(), user_a["run_id"], action_id, idem_key),
                     )
-                    intent_id = cur.fetchone()[0]
-
-                    cur.execute(
-                        """
-                        SELECT audit_id
-                        FROM public.record_audit_outcome(
-                            %s, 'success', 'outcome', 'worker', 'web_fetch', 'tool', NULL, %s, %s, %s
-                        )
-                        """,
-                        (corr_id, user_a["run_id"], action_id, idem_key),
-                    )
-                    outcome_id = cur.fetchone()[0]
-                    assert outcome_id > intent_id
-
-            # Duplicate 'intent' for the same idempotency_key is rejected
-            with pytest.raises(pg_errors.UniqueViolation):
-                with conn.transaction():
-                    with conn.cursor() as cur:
-                        _set_local_user(cur, user_a["user_id"])
-                        cur.execute(
-                            """
-                            SELECT audit_id
-                            FROM public.record_audit_intent(
-                                %s, 'worker', 'web_fetch', 'tool', NULL, %s, %s, %s
-                            )
-                            """,
-                            (uuid.uuid4(), user_a["run_id"], action_id, idem_key),
-                        )
-        else:
-            # Worker cannot invoke app-only record_audit_intent either
-            with pytest.raises(pg_errors.InsufficientPrivilege):
-                with conn.transaction():
-                    with conn.cursor() as cur:
-                        _set_local_user(cur, user_a["user_id"])
-                        cur.execute(
-                            "SELECT * FROM public.record_audit_intent(%s, 'worker', 'web_fetch', 'tool')",
-                            (corr_id,),
-                        )
-            with conn.transaction():
-                with conn.cursor() as cur:
-                    _set_local_user(cur, user_a["user_id"])
-                    cur.execute("SELECT id FROM public.audit_log LIMIT 1")
-                    intent_id = cur.fetchone()[0]
 
         # UPDATE, DELETE, TRUNCATE must be denied by SQL privileges
         for stmt in (

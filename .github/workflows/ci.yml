@@ -293,6 +293,27 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -B -m pytest -v backend/tests/test_api.py
 
+  worker-unit-tests:
+    name: Durable Worker Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install worker test dependencies
+        run: python -m pip install --no-cache-dir "psycopg[binary]>=3.2,<4" "pytest>=8,<9"
+
+      - name: Run worker unit tests
+        env:
+          PYTHONPATH: backend
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -B -m pytest -v worker/tests
+
 # Phase 1+ gates to be enabled alongside application code (PRD-v1.3.md Section 11.2):
 # - API Security test suite (TC-SEC-01..48)
 # - SCA dependency scan, APK static check, SBOM generation, and isolated signed release

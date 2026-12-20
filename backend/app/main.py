@@ -47,7 +47,9 @@ from app.modules.store import (
     SessionLimitError,
 )
 
-_TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled", "timed_out"})
+_TERMINAL_RUN_STATUSES = frozenset(
+    {"completed", "failed", "cancelled", "timed_out", "unresolved_audit_state"}
+)
 _FORBIDDEN_TICKET_QUERY_KEYS = frozenset(
     {"ticket", "sse_ticket", "sse-ticket", "x-sse-ticket", "token"}
 )
@@ -131,6 +133,13 @@ class CancelRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str = Field(default="user_requested", min_length=1, max_length=64)
+
+
+class ApprovalDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: str = Field(pattern=r"^(approve|reject)$")
+    action_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -1404,6 +1413,53 @@ def create_app(
             user_id=auth.user_id, status=status_filter
         )
         return {"items": items}
+
+    @app.post("/v1/approvals/{approval_id}/decision")
+    async def decide_approval(
+        approval_id: uuid.UUID,
+        payload: ApprovalDecisionRequest,
+        auth: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        decide = getattr(app.state.store, "decide_approval_and_enqueue", None)
+        if decide is None:
+            raise APIError(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="APPROVAL_EXECUTION_UNAVAILABLE",
+                message="Approval execution is unavailable in this runtime.",
+                retryable=True,
+            )
+        result = decide(
+            user_id=auth.user_id,
+            approval_id=str(approval_id),
+            decision=payload.decision,
+            action_hash=payload.action_hash,
+        )
+        outcome = result["outcome"]
+        if outcome == "not_found":
+            raise APIError(
+                status_code=status.HTTP_404_NOT_FOUND,
+                code="APPROVAL_NOT_FOUND",
+                message="Approval not found.",
+            )
+        if outcome != "decided":
+            code = {
+                "expired": "APPROVAL_EXPIRED",
+                "action_hash_mismatch": "APPROVAL_ACTION_HASH_MISMATCH",
+                "already_decided": "APPROVAL_ALREADY_DECIDED",
+                "already_consumed": "APPROVAL_ALREADY_CONSUMED",
+            }.get(outcome, "APPROVAL_DECISION_REJECTED")
+            raise APIError(
+                status_code=status.HTTP_409_CONFLICT,
+                code=code,
+                message="Approval decision could not be applied.",
+            )
+        return {
+            "approval_id": result["approval_id"],
+            "status": result["status"],
+            "decided_at": _iso(result["decided_at"]),
+            "outcome": outcome,
+            "queued": result["outbox_id"] is not None,
+        }
 
     return app
 
