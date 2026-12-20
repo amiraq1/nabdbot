@@ -1,6 +1,8 @@
 package com.amnabd.nabdbot.data
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -17,6 +19,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class NabdbotApiTest {
     private data class CapturedRequest(
@@ -79,6 +84,7 @@ class NabdbotApiTest {
 
     @After
     fun stopServer() {
+        NabdbotApi.configureSessionStore(null)
         accepting = false
         server.close()
         serverThread.join(2_000)
@@ -206,6 +212,95 @@ class NabdbotApiTest {
         assertEquals(0, error.code)
         assertTrue(error.messageAr.contains("عنوان الخادم"))
     }
+
+    @Test
+    fun concurrent401ResponsesShareOneRefreshAndPersistRotatedTokens() = runBlocking {
+        val store = makeSessionStore()
+        val original = UserSession(
+            accessToken = "old-access-token",
+            refreshToken = "old-refresh-token-0123456789012345",
+            expiresAtEpochMillis = 1_000L,
+            refreshExpiresAt = "2030-01-01T00:00:00Z",
+            deviceId = "device-display-only"
+        )
+        assertTrue(store.saveSession(original))
+        val updatedSession = AtomicReference<UserSession?>()
+        NabdbotApi.configureSessionStore(store, onSessionUpdated = { updatedSession.set(it) })
+        val refreshCount = AtomicInteger()
+        val protectedCount = AtomicInteger()
+        val path = "/v1/conversations"
+        handlers[path] = { request, output ->
+            val attempt = protectedCount.incrementAndGet()
+            requests["protected-$attempt"] = request.capture()
+            if (request.headers["authorization"] == "Bearer old-access-token") {
+                respond(output, 401, """{"error":{"code":"ACCESS_TOKEN_INVALID","message":"safe"}}""")
+            } else {
+                respond(output, 200, """{"items":[]}""")
+            }
+        }
+        handlers["/v1/auth/refresh"] = { request, output ->
+            refreshCount.incrementAndGet()
+            requests["refresh"] = request.capture()
+            respond(
+                output,
+                200,
+                """{"token_type":"Bearer","access_token":"rotated-access-token","expires_in":900,"refresh_token":"rotated-refresh-token-0123456789012345","refresh_expires_at":"2030-02-01T00:00:00Z"}"""
+            )
+        }
+
+        val results = coroutineScope {
+            listOf(
+                async { NabdbotApi.listConversations(baseUrl, original.accessToken) },
+                async { NabdbotApi.listConversations(baseUrl, original.accessToken) }
+            ).map { it.await() }
+        }
+
+        assertTrue(results.all { it.isSuccess })
+        assertEquals(1, refreshCount.get())
+        assertEquals(4, protectedCount.get())
+        assertEquals("old-refresh-token-0123456789012345", JSONObject(requests.getValue("refresh").body).getString("refresh_token"))
+        val persisted = store.readSession() ?: throw AssertionError("rotated session missing")
+        assertEquals("rotated-access-token", persisted.accessToken)
+        assertEquals("rotated-refresh-token-0123456789012345", persisted.refreshToken)
+        assertEquals(persisted, updatedSession.get())
+        assertTrue(persisted.expiresAtEpochMillis > System.currentTimeMillis())
+    }
+
+    @Test
+    fun failedRefreshWipesSessionAndEmitsUnauthenticatedEvent() = runBlocking {
+        val store = makeSessionStore()
+        val original = UserSession(
+            accessToken = "old-access-token",
+            refreshToken = "private-refresh-token-value-0123456789",
+            expiresAtEpochMillis = 1_000L,
+            refreshExpiresAt = "2030-01-01T00:00:00Z",
+            deviceId = "device-display-only"
+        )
+        assertTrue(store.saveSession(original))
+        val unauthenticated = AtomicBoolean(false)
+        NabdbotApi.configureSessionStore(
+            store = store,
+            onUnauthenticated = { unauthenticated.set(true) }
+        )
+        handlers["/v1/conversations"] = { _, output ->
+            respond(output, 401, """{"error":{"code":"ACCESS_TOKEN_INVALID"}}""")
+        }
+        handlers["/v1/auth/refresh"] = { _, output ->
+            respond(output, 401, """{"error":{"code":"REFRESH_TOKEN_INVALID"}}""")
+        }
+
+        val result = NabdbotApi.listConversations(baseUrl, original.accessToken)
+
+        assertTrue(result.isFailure)
+        assertNull(store.readSession())
+        assertTrue(unauthenticated.get())
+        assertFalse(result.exceptionOrNull()?.message.orEmpty().contains(original.refreshToken))
+    }
+
+    private fun makeSessionStore(): SecureSessionStore = SecureSessionStore(
+        storage = MemoryEncryptedSessionStorage(),
+        cipher = TestSessionCipher()
+    )
 
     private fun serve(socket: Socket) {
         socket.soTimeout = 5_000

@@ -42,10 +42,13 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -129,7 +132,13 @@ private val EnglishTicklePhrases = listOf(
 @Composable
 fun OnboardingScreen(
     isRtl: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    initialBackendUrl: String = "",
+    isSigningIn: Boolean = false,
+    authError: String? = null,
+    onSaveBackendUrl: (String) -> Boolean = { false },
+    onGoogleSignIn: () -> Unit = {},
+    onCancelSignIn: () -> Unit = {}
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val extendedColors = NabdbotTheme.extendedColors
@@ -140,6 +149,11 @@ fun OnboardingScreen(
     var isStarted by remember { mutableStateOf(false) }
     var hasPlayedIntro by rememberSaveable { mutableStateOf(false) }
     var capabilityIndex by remember { mutableIntStateOf(0) }
+    var backendUrl by rememberSaveable(initialBackendUrl) { mutableStateOf(initialBackendUrl) }
+    var isEditingBackendUrl by rememberSaveable(initialBackendUrl) {
+        mutableStateOf(initialBackendUrl.isBlank())
+    }
+    var backendUrlMessage by rememberSaveable { mutableStateOf<String?>(null) }
 
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -613,7 +627,7 @@ fun OnboardingScreen(
 
             Spacer(modifier = Modifier.height(NabdbotSpacing.xl))
 
-            // Google Sign-In Demo Button (intentionally disabled for offline scaffold)
+            // Production Google OIDC sign-in and backend endpoint configuration.
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
@@ -623,9 +637,50 @@ fun OnboardingScreen(
                         translationY = ctaOffsetY.value.dp.toPx()
                     }
             ) {
+                if (isEditingBackendUrl) {
+                    OutlinedTextField(
+                        value = backendUrl,
+                        onValueChange = { backendUrl = it },
+                        label = { Text(if (isRtl) "عنوان الخادم الخلفي" else "Backend URL") },
+                        placeholder = { Text("https://api.example.com") },
+                        singleLine = true,
+                        enabled = !isSigningIn,
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    TextButton(
+                        onClick = {
+                            val saved = onSaveBackendUrl(backendUrl)
+                            backendUrlMessage = if (saved) {
+                                if (isRtl) "تم حفظ عنوان الخادم." else "Backend URL saved."
+                            } else {
+                                if (isRtl) "أدخل عنوان خادم صالحاً أولاً." else "Enter a valid backend URL first."
+                            }
+                            if (saved) isEditingBackendUrl = false
+                        },
+                        enabled = !isSigningIn
+                    ) {
+                        Text(if (isRtl) "حفظ عنوان الخادم" else "Save backend URL")
+                    }
+                } else {
+                    TextButton(
+                        onClick = { isEditingBackendUrl = true },
+                        enabled = !isSigningIn
+                    ) {
+                        Text(if (isRtl) "تغيير عنوان الخادم" else "Change backend URL")
+                    }
+                }
+                backendUrlMessage?.let { message ->
+                    Text(
+                        text = message,
+                        color = if (backendUrl.isBlank()) colorScheme.error else colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
                 Button(
-                    onClick = { },
-                    enabled = false,
+                    onClick = onGoogleSignIn,
+                    enabled = !isSigningIn && backendUrl.isNotBlank(),
                     shape = RoundedCornerShape(999.dp),
                     contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp),
                     colors = ButtonDefaults.buttonColors(
@@ -636,20 +691,50 @@ fun OnboardingScreen(
                         .fillMaxWidth()
                         .heightIn(min = NabdbotSpacing.minTouchTarget)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AccountCircle,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.size(NabdbotSpacing.sm))
+                    if (isSigningIn) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.size(NabdbotSpacing.sm))
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.AccountCircle,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.size(NabdbotSpacing.sm))
+                    }
                     Text(
                         text = if (isRtl) {
-                            "تسجيل الدخول عبر Google (وضع العرض التجريبي معطّل)"
+                            if (isSigningIn) "جارٍ فتح تسجيل الدخول..." else "تسجيل الدخول عبر Google"
                         } else {
-                            "Sign in with Google (Demo Disabled)"
+                            if (isSigningIn) "Opening sign-in..." else "Sign in with Google"
                         },
                         style = MaterialTheme.typography.labelLarge
                     )
+                }
+
+                if (isSigningIn) {
+                    TextButton(onClick = onCancelSignIn) {
+                        Text(if (isRtl) "إلغاء تسجيل الدخول" else "Cancel sign-in")
+                    }
+                }
+
+                authError?.let { message ->
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = message,
+                            color = colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(NabdbotSpacing.md)
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(NabdbotSpacing.md))
@@ -671,9 +756,9 @@ fun OnboardingScreen(
                         )
                         Text(
                             text = if (isRtl) {
-                                "الخصوصية والأمان: هذا الهيكل التجريبي يعمل محلياً دون شبكة أو أذونات أو أسرار. في النسخة الكاملة تُعالج بياناتك بشفافية، ولا يُنفّذ أي إجراء خارجي إلا بعد موافقتك الصريحة."
+                                "الخصوصية والأمان: تُدار جلسة الدخول عبر الخادم، وتُحفظ الرموز مشفّرة بمفتاح Android Keystore على هذا الجهاز."
                             } else {
-                                "Privacy & Security: This demo scaffold runs locally with zero network calls, zero permissions, and zero secrets. Sensitive actions always require explicit approval."
+                                "Privacy & Security: Sign-in is handled by the backend, and session tokens are encrypted with Android Keystore on this device."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = colorScheme.onSurfaceVariant

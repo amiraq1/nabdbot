@@ -5,6 +5,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
@@ -20,7 +22,6 @@ data class ChatReply(
     val runStatus: String
 )
 
-/** A conversation summary returned by `GET /v1/conversations`. */
 data class ConversationSummary(
     val id: String,
     val title: String,
@@ -29,7 +30,6 @@ data class ConversationSummary(
     val updatedAt: String
 )
 
-/** A stored conversation message returned by `GET /v1/conversations/{id}/messages`. */
 data class ConversationMessage(
     val id: String,
     val role: String,
@@ -37,6 +37,19 @@ data class ConversationMessage(
     val provider: String?,
     val model: String?,
     val createdAt: String
+)
+
+data class OidcStartResponse(
+    val authorizationUrl: String,
+    val state: String,
+    val expiresInSeconds: Long
+)
+
+data class OidcTokenResponse(
+    val accessToken: String,
+    val expiresInSeconds: Long,
+    val refreshToken: String,
+    val refreshExpiresAt: String
 )
 
 private sealed interface SseEvent {
@@ -51,369 +64,278 @@ private const val READ_TIMEOUT_MS = 45_000
 class BackendException(
     val code: Int,
     val messageAr: String,
-    cause: Throwable? = null
-) : IOException(messageAr, cause)
+    val backendCode: String? = null
+) : IOException(messageAr)
 
 internal fun Throwable.toBackendException(): BackendException = when (this) {
-    is BackendException -> BackendException(
-        code = this.code,
-        messageAr = this.messageAr.ifBlank { "فشل الاتصال بالخادم الخلفي." },
-        cause = this.cause
-    )
-    is IllegalArgumentException -> BackendException(0, "بيانات غير صالحة: ${message ?: "تحقق من المدخلات."}")
-    else -> BackendException(0, "فشل الاتصال بالخادم الخلفي. تحقق من الشبكة وأعد المحاولة.", this)
+    is BackendException -> BackendException(code, messageAr, backendCode)
+    is IllegalArgumentException -> BackendException(0, "بيانات غير صالحة. تحقق من الإعدادات.")
+    else -> BackendException(0, "فشل الاتصال بالخادم الخلفي. تحقق من الشبكة وأعد المحاولة.")
 }
 
 internal fun normalizeBaseUrl(baseUrl: String): String = baseUrl.trim().trimEnd('/')
 
-private fun HttpURLConnection.applyCommon(token: String) {
-    connectTimeout = CONNECT_TIMEOUT_MS
-    readTimeout = READ_TIMEOUT_MS
-    setRequestProperty("Accept", "application/json")
-    // Token travels in the Authorization header only (never in URL/query), and is never logged.
-    if (token.isNotBlank()) {
-        setRequestProperty("Authorization", "Bearer $token")
-    }
-}
-
-private fun HttpURLConnection.executeBody(): String {
-    val code = responseCode
-    val stream = if (code in 200..299) inputStream else errorStream
-    return try {
-        val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-        if (code in 200..299) text else throw BackendException(
-            code = code,
-            messageAr = httpErrorMessage(code, text)
-        )
-    } finally {
-        stream?.close()
-    }
-}
-
-private fun httpErrorMessage(code: Int, body: String): String {
-    val detail = runCatching {
-        JSONObject(body)
-            .optJSONObject("error")
-            ?.optString("message")
-            .orEmpty()
-    }.getOrNull().orEmpty()
-    return when (code) {
-        400 -> "طلب غير صالح. راجع البيانات وأعد المحاولة."
-        401 -> "الرخصة/التوكن غير صالحة. تحقق من بيانات الدخول وأعد المحاولة."
-        403 -> "غير مصرح لك بهذا الإجراء."
-        404 -> "النقطة المطلوبة غير موجودة على الخادم."
-        408, 429 -> "الخادم مشغول أو تجاوزت معدل الطلبات. انتظر قليلاً وأعد المحاولة."
-        in 500..599 -> "حدث خطأ داخلي في الخادم. أعد المحاولة لاحقاً."
-        else -> if (detail.isNotEmpty()) detail else "فشل الطلب (HTTP $code)."
-    }
-}
-
-private fun jsonString(value: String): String = JSONObject.quote(value)
-
 private fun encodePath(value: String): String =
-    URLEncoder.encode(value, Charsets.UTF_8.name())
+    URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")
 
 private fun JSONObject.optNullableString(name: String): String? =
     if (isNull(name)) null else optString(name).ifEmpty { null }
 
-private fun parseConversation(json: JSONObject): ConversationSummary =
-    ConversationSummary(
-        id = json.optString("id"),
-        title = json.optString("title").ifEmpty { "محادثة" },
-        defaultMode = json.optString("default_mode").ifEmpty { "discussion" },
-        createdAt = json.optString("created_at"),
-        updatedAt = json.optString("updated_at")
-    )
+private fun JSONObject.errorCode(): String? = runCatching {
+    optJSONObject("error")?.optString("code")?.takeIf { it.isNotBlank() }
+}.getOrNull()
 
-private fun parseConversationMessage(json: JSONObject): ConversationMessage =
-    ConversationMessage(
-        id = json.optString("id"),
-        role = json.optString("role"),
-        content = json.optString("content"),
-        provider = json.optNullableString("provider"),
-        model = json.optNullableString("model"),
-        createdAt = json.optString("created_at")
-    )
-
-private fun parseSseEvent(eventType: String, data: String): SseEvent? {
-    if (eventType == "heartbeat" || data.isBlank()) return null
-    val json = runCatching { JSONObject(data) }.getOrNull() ?: return null
-    return when (eventType) {
-        "message.delta" -> {
-            val text = json.optString("text")
-            if (text.isEmpty()) null else SseEvent.Delta(text)
-        }
-        "run.completed" -> SseEvent.Completed(
-            provider = json.optString("provider").ifEmpty { "unknown" },
-            model = json.optString("model").ifEmpty { "unknown" }
-        )
-        "run.failed" -> SseEvent.Failed(
-            BackendException(
-                code = 0,
-                messageAr = json.optString("message").ifEmpty { "فشل توليد الرد." }
-            )
-        )
-        else -> null
+/** Server-controlled messages are deliberately ignored so a malformed error cannot echo secrets. */
+private fun httpErrorMessage(code: Int, apiCode: String?): String = when (apiCode) {
+    "OIDC_REDIRECT_URI_REJECTED", "OIDC_REDIRECT_MISMATCH" ->
+        "عنوان إعادة التوجيه غير مقبول لهذا الخادم."
+    "OIDC_UNAVAILABLE" -> "تسجيل الدخول غير متاح مؤقتاً. أعد المحاولة لاحقاً."
+    "OIDC_STATE_INVALID", "OIDC_PKCE_MISMATCH", "OIDC_PKCE_INVALID" ->
+        "تعذّر التحقق من طلب تسجيل الدخول. ابدأ محاولة جديدة."
+    "OIDC_ID_TOKEN_INVALID", "OIDC_EMAIL_UNVERIFIED" ->
+        "تعذّر التحقق من حساب Google."
+    "REFRESH_TOKEN_REUSE", "REFRESH_TOKEN_INVALID" -> "انتهت جلسة الدخول. سجّل الدخول مجدداً."
+    "SESSION_LIMIT_REACHED" -> "وصل الحساب إلى الحد الأقصى للجلسات النشطة."
+    "REQUEST_VALIDATION_ERROR" -> "الطلب غير صالح. راجع البيانات وأعد المحاولة."
+    else -> when (code) {
+        400, 422 -> "طلب غير صالح. راجع البيانات وأعد المحاولة."
+        401 -> "انتهت جلسة الدخول أو لم تعد صالحة."
+        403 -> "غير مصرح لك بهذا الإجراء."
+        404 -> "النقطة المطلوبة غير موجودة على الخادم."
+        408, 429 -> "الخادم مشغول أو تجاوزت معدل الطلبات. انتظر قليلاً وأعد المحاولة."
+        in 500..599 -> "حدث خطأ داخلي في الخادم. أعد المحاولة لاحقاً."
+        else -> "فشل الطلب (HTTP $code)."
     }
 }
 
-private fun issueStreamTicket(baseUrl: String, token: String, runId: String): String {
-    val conn = URL(
-        "${normalizeBaseUrl(baseUrl)}/v1/runs/${encodePath(runId)}/stream-ticket"
-    ).openConnection() as HttpURLConnection
-    try {
-        conn.requestMethod = "POST"
-        conn.applyCommon(token)
-        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-        conn.doOutput = true
-        conn.setFixedLengthStreamingMode(0)
-        conn.outputStream.use { }
-        val json = JSONObject(conn.executeBody())
-        val ticket = json.optString("ticket")
-        if (ticket.isBlank()) {
-            throw BackendException(0, "الخادم لم يُرجع تذكرة بث صالحة.")
-        }
-        return ticket
-    } finally {
-        conn.disconnect()
-    }
-}
-
-/**
- * Reads `GET /v1/runs/{runId}/events` line by line using the one-time
- * `X-SSE-Ticket` header (never a query parameter). Invokes [onEvent] for each
- * relevant parsed event and returns after a terminal event.
- */
-private fun readRunEventStream(
+private fun executeRequest(
     baseUrl: String,
-    token: String,
-    runId: String,
-    onEvent: (SseEvent) -> Unit
-) {
-    val ticket = issueStreamTicket(baseUrl, token, runId)
-    val conn = URL(
-        "${normalizeBaseUrl(baseUrl)}/v1/runs/${encodePath(runId)}/events"
-    ).openConnection() as HttpURLConnection
+    path: String,
+    method: String,
+    bearerToken: String = "",
+    body: String? = null,
+    accept: String = "application/json",
+    headers: Map<String, String> = emptyMap()
+): String {
+    requireValidBaseUrl(baseUrl)
+    val connection = URL("${normalizeBaseUrl(baseUrl)}$path").openConnection() as HttpURLConnection
     try {
-        conn.requestMethod = "GET"
-        conn.connectTimeout = CONNECT_TIMEOUT_MS
-        conn.readTimeout = READ_TIMEOUT_MS
-        conn.setRequestProperty("Accept", "text/event-stream")
-        conn.setRequestProperty("X-SSE-Ticket", ticket)
-        if (token.isNotBlank()) {
-            conn.setRequestProperty("Authorization", "Bearer $token")
+        connection.requestMethod = method
+        connection.connectTimeout = CONNECT_TIMEOUT_MS
+        connection.readTimeout = READ_TIMEOUT_MS
+        connection.setRequestProperty("Accept", accept)
+        if (bearerToken.isNotBlank()) {
+            connection.setRequestProperty("Authorization", "Bearer $bearerToken")
         }
-        val code = conn.responseCode
-        if (code !in 200..299) {
-            val body = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-            throw BackendException(code, httpErrorMessage(code, body))
+        headers.forEach { (key, value) -> connection.setRequestProperty(key, value) }
+        if (body != null) {
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         }
-        conn.inputStream.bufferedReader().use { reader ->
-            var eventType: String? = null
-            val data = StringBuilder()
-            fun dispatch(): Boolean {
-                val rawData = data.toString()
-                val parsed = if (rawData.isNotBlank()) {
-                    parseSseEvent(eventType.orEmpty(), rawData)
-                } else {
-                    null
-                }
-                eventType = null
-                data.setLength(0)
-                if (parsed != null) {
-                    onEvent(parsed)
-                    return parsed is SseEvent.Completed || parsed is SseEvent.Failed
-                }
-                return false
-            }
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) {
-                    if (dispatch()) break
-                } else if (line.startsWith("event:")) {
-                    eventType = line.removePrefix("event:").trim()
-                } else if (line.startsWith("data:")) {
-                    val chunk = line.removePrefix("data:").trim()
-                    if (data.isNotEmpty()) data.append('\n')
-                    data.append(chunk)
-                }
-            }
-            dispatch()
+        val status = connection.responseCode
+        val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+        val response = try {
+            stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        } finally {
+            stream?.close()
         }
+        if (status !in 200..299) {
+            val apiCode = runCatching { JSONObject(response).errorCode() }.getOrNull()
+            throw BackendException(status, httpErrorMessage(status, apiCode), apiCode)
+        }
+        return response
     } finally {
-        conn.disconnect()
+        connection.disconnect()
+    }
+}
+
+private fun requireValidBaseUrl(baseUrl: String) {
+    val normalized = normalizeBaseUrl(baseUrl)
+    if (normalized.isEmpty()) throw BackendException(0, "عنوان الخادم الخلفي غير مضبوط.")
+    val parsed = runCatching { URL(normalized) }.getOrNull()
+        ?: throw BackendException(0, "عنوان الخادم الخلفي غير صالح.")
+    if (parsed.protocol !in setOf("http", "https") || parsed.host.isBlank()) {
+        throw BackendException(0, "عنوان الخادم الخلفي غير صالح.")
     }
 }
 
 /**
- * Minimal Nabdbot backend client built on `HttpURLConnection` + `org.json`.
- *
- * No new dependencies: Kotlin stdlib, `org.json`, and coroutines (transitively
- * available). All blocking I/O runs on [Dispatchers.IO] and every call is a
- * `suspend` returning [Result]. The token is only ever sent as an
- * `Authorization: Bearer` header and is never logged.
+ * REST client. Access tokens are sent only in Authorization headers. Auth request bodies and
+ * tokens are never logged, interpolated into exceptions, or included in server-provided messages.
  */
 object NabdbotApi {
+    @Volatile private var sessionStore: SecureSessionStore? = null
+    @Volatile private var unauthenticatedListener: (() -> Unit)? = null
+    @Volatile private var sessionUpdatedListener: ((UserSession) -> Unit)? = null
+    private val refreshMutex = Mutex()
 
-    /** GET /healthz — backend liveness. Resolves with the raw response body. */
-    suspend fun health(
-        baseUrl: String,
-        token: String = ""
-    ): Result<String> = withContext(Dispatchers.IO) {
-        try {
-            requireValidBaseUrl(baseUrl)
-            val conn = URL("${normalizeBaseUrl(baseUrl)}/healthz").openConnection() as HttpURLConnection
-            try {
-                conn.requestMethod = "GET"
-                conn.applyCommon(token)
-                Result.success(conn.executeBody().ifEmpty { "ok" })
-            } finally {
-                conn.disconnect()
-            }
-        } catch (e: Exception) {
-            Result.failure(e.toBackendException())
-        }
+    internal fun configureSessionStore(
+        store: SecureSessionStore?,
+        onUnauthenticated: () -> Unit = {},
+        onSessionUpdated: (UserSession) -> Unit = {}
+    ) {
+        sessionStore = store
+        unauthenticatedListener = onUnauthenticated
+        sessionUpdatedListener = onSessionUpdated
     }
 
-    /**
-     * POST /v1/conversations — creates a conversation and returns its id.
-     * The response must contain an `id` (or `conversation_id`) field.
-     */
+    /** GET /healthz — backend liveness; no refresh is needed for this public endpoint. */
+    suspend fun health(baseUrl: String, token: String = ""): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                executeRequest(baseUrl, "/healthz", "GET", bearerToken = token).ifEmpty { "ok" }
+            }.mapFailure()
+        }
+
+    /** POST /v1/auth/oidc/start using the backend's exact redirect_uri / PKCE schema. */
+    suspend fun startOidc(
+        baseUrl: String,
+        redirectUri: String,
+        codeChallenge: String
+    ): Result<OidcStartResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = JSONObject().apply {
+                put("redirect_uri", redirectUri)
+                put("code_challenge", codeChallenge)
+                put("code_challenge_method", "S256")
+            }.toString()
+            val response = JSONObject(
+                executeRequest(baseUrl, "/v1/auth/oidc/start", "POST", body = body)
+            )
+            val authorizationUrl = response.optString("authorization_url")
+            val state = response.optString("state")
+            val expiresIn = response.optLong("expires_in", 0L)
+            val authUrl = runCatching { URL(authorizationUrl) }.getOrNull()
+            if (authUrl?.protocol != "https" || authUrl.host.isBlank() ||
+                state.length !in 20..256 || expiresIn <= 0L
+            ) {
+                throw BackendException(0, "تعذّر بدء تسجيل الدخول بأمان.")
+            }
+            OidcStartResponse(authorizationUrl, state, expiresIn)
+        }.mapFailure()
+    }
+
+    /** POST /v1/auth/oidc/exchange; the Google code is sent only in the JSON request body. */
+    suspend fun exchangeOidc(
+        baseUrl: String,
+        code: String,
+        state: String,
+        codeVerifier: String,
+        redirectUri: String,
+        deviceId: String
+    ): Result<OidcTokenResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = JSONObject().apply {
+                put("code", code)
+                put("state", state)
+                put("code_verifier", codeVerifier)
+                put("redirect_uri", redirectUri)
+                put("device_id", deviceId)
+            }.toString()
+            val json = JSONObject(
+                executeRequest(baseUrl, "/v1/auth/oidc/exchange", "POST", body = body)
+            )
+            parseTokenResponse(json)
+        }.mapFailure()
+    }
+
+    /** POST /v1/auth/logout, using the refresh token as required by the backend contract. */
+    suspend fun logout(baseUrl: String, refreshToken: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val body = JSONObject().put("refresh_token", refreshToken)
+                    .put("all_sessions", false).toString()
+                executeRequest(baseUrl, "/v1/auth/logout", "POST", body = body)
+                Unit
+            }.mapFailure()
+        }
+
     suspend fun createConversation(
         baseUrl: String,
         token: String = "",
         mode: String = "discussion"
     ): Result<String> = withContext(Dispatchers.IO) {
-        try {
-            requireValidBaseUrl(baseUrl)
-            val conn = URL("${normalizeBaseUrl(baseUrl)}/v1/conversations").openConnection() as HttpURLConnection
-            try {
-                conn.requestMethod = "POST"
-                conn.doOutput = true
-                conn.applyCommon(token)
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                val body = buildString {
-                    append("{\"title\":")
-                    append(jsonString("Nabdbot"))
-                    append(",\"default_mode\":")
-                    append(jsonString(mode))
-                    append('}')
+        runCatching {
+            val body = JSONObject().put("title", "Nabdbot")
+                .put("default_mode", mode).toString()
+            val json = JSONObject(
+                authenticatedRequest(baseUrl, token) { activeToken ->
+                    executeRequest(baseUrl, "/v1/conversations", "POST", activeToken, body)
                 }
-                conn.outputStream.use { out ->
-                    out.write(body.toByteArray(Charsets.UTF_8))
-                }
-                val json = JSONObject(conn.executeBody())
-                val id = json.optString("id").ifEmpty { json.optString("conversation_id") }
-                if (id.isBlank()) throw BackendException(0, "الخادم لم يُرجع معرّف محادثة.")
-                Result.success(id)
-            } finally {
-                conn.disconnect()
-            }
-        } catch (e: Exception) {
-            Result.failure(e.toBackendException())
-        }
+            )
+            json.optString("id").ifEmpty { json.optString("conversation_id") }
+                .takeIf { it.isNotBlank() }
+                ?: throw BackendException(0, "الخادم لم يُرجع معرّف محادثة.")
+        }.mapFailure()
     }
 
-    /**
-     * GET /v1/conversations — authenticated endpoint used to verify the token.
-     * Parses the conversation list (newest first, as returned by the backend).
-     */
     suspend fun listConversations(
         baseUrl: String,
         token: String = ""
     ): Result<List<ConversationSummary>> = withContext(Dispatchers.IO) {
-        try {
-            requireValidBaseUrl(baseUrl)
-            val conn = URL("${normalizeBaseUrl(baseUrl)}/v1/conversations").openConnection() as HttpURLConnection
-            try {
-                conn.requestMethod = "GET"
-                conn.applyCommon(token)
-                val json = JSONObject(conn.executeBody().ifEmpty { "{}" })
-                val items = json.optJSONArray("items")
-                val result = ArrayList<ConversationSummary>()
-                if (items != null) {
-                    for (index in 0 until items.length()) {
-                        val item = items.optJSONObject(index) ?: continue
-                        result.add(parseConversation(item))
-                    }
+        runCatching {
+            val json = JSONObject(
+                authenticatedRequest(baseUrl, token) { activeToken ->
+                    executeRequest(baseUrl, "/v1/conversations", "GET", activeToken)
                 }
-                Result.success(result)
-            } finally {
-                conn.disconnect()
+            )
+            val items = json.optJSONArray("items")
+            buildList {
+                if (items != null) for (index in 0 until items.length()) {
+                    val item = items.optJSONObject(index) ?: continue
+                    add(parseConversation(item))
+                }
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(e.toBackendException())
-        }
+        }.mapFailure()
     }
 
-    /** GET /v1/conversations/{id}/messages — loads stored conversation history. */
     suspend fun getMessages(
         baseUrl: String,
         token: String = "",
         conversationId: String
     ): Result<List<ConversationMessage>> = withContext(Dispatchers.IO) {
-        try {
-            requireValidBaseUrl(baseUrl)
+        runCatching {
             if (conversationId.isBlank()) throw BackendException(0, "معرّف المحادثة فارغ.")
-            val conn = URL(
-                "${normalizeBaseUrl(baseUrl)}/v1/conversations/${encodePath(conversationId)}/messages"
-            ).openConnection() as HttpURLConnection
-            try {
-                conn.requestMethod = "GET"
-                conn.applyCommon(token)
-                val json = JSONObject(conn.executeBody().ifEmpty { "{}" })
-                val items = json.optJSONArray("items")
-                val result = ArrayList<ConversationMessage>()
-                if (items != null) {
-                    for (index in 0 until items.length()) {
-                        val item = items.optJSONObject(index) ?: continue
-                        result.add(parseConversationMessage(item))
-                    }
+            val json = JSONObject(
+                authenticatedRequest(baseUrl, token) { activeToken ->
+                    executeRequest(
+                        baseUrl,
+                        "/v1/conversations/${encodePath(conversationId)}/messages",
+                        "GET",
+                        activeToken
+                    )
                 }
-                Result.success(result)
-            } finally {
-                conn.disconnect()
+            )
+            val items = json.optJSONArray("items")
+            buildList {
+                if (items != null) for (index in 0 until items.length()) {
+                    val item = items.optJSONObject(index) ?: continue
+                    add(parseConversationMessage(item))
+                }
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(e.toBackendException())
-        }
+        }.mapFailure()
     }
 
-    /** DELETE /v1/conversations/{id} — deletes a conversation. */
     suspend fun deleteConversation(
         baseUrl: String,
         token: String = "",
         conversationId: String
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            requireValidBaseUrl(baseUrl)
+        runCatching {
             if (conversationId.isBlank()) throw BackendException(0, "معرّف المحادثة فارغ.")
-            val conn = URL(
-                "${normalizeBaseUrl(baseUrl)}/v1/conversations/${encodePath(conversationId)}"
-            ).openConnection() as HttpURLConnection
-            try {
-                conn.requestMethod = "DELETE"
-                conn.applyCommon(token)
-                conn.executeBody()
-                Result.success(Unit)
-            } finally {
-                conn.disconnect()
+            authenticatedRequest(baseUrl, token) { activeToken ->
+                executeRequest(
+                    baseUrl,
+                    "/v1/conversations/${encodePath(conversationId)}",
+                    "DELETE",
+                    activeToken
+                )
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(e.toBackendException())
-        }
+            Unit
+        }.mapFailure()
     }
 
-    /**
-     * POST /v1/conversations/{id}/messages — sends a message and returns the
-     * parsed [ChatReply]. [mode] is one of `discussion` / `execute`.
-     */
     suspend fun sendMessage(
         baseUrl: String,
         token: String,
@@ -422,58 +344,36 @@ object NabdbotApi {
         mode: String = "discussion",
         providerKey: String = ""
     ): Result<ChatReply> = withContext(Dispatchers.IO) {
-        try {
-            requireValidBaseUrl(baseUrl)
+        runCatching {
             if (conversationId.isBlank()) throw BackendException(0, "معرّف المحادثة فارغ.")
-            val conn = URL(
-                "${normalizeBaseUrl(baseUrl)}/v1/conversations/${encodePath(conversationId)}/messages"
-            ).openConnection() as HttpURLConnection
-            try {
-                conn.requestMethod = "POST"
-                conn.doOutput = true
-                conn.applyCommon(token)
-                val trimmedProviderKey = providerKey.trim()
-                if (trimmedProviderKey.isNotEmpty()) {
-                    conn.setRequestProperty("X-Provider-Key", trimmedProviderKey)
-                }
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                val body = buildString {
-                    append("{\"content\":")
-                    append(jsonString(content))
-                    append(",\"mode\":")
-                    append(jsonString(mode))
-                    append('}')
-                }
-                conn.outputStream.use { out ->
-                    out.write(body.toByteArray(Charsets.UTF_8))
-                }
-                val json = JSONObject(conn.executeBody())
-                val assistant = json.optJSONObject("assistant_message")
-                val run = json.optJSONObject("run")
-                Result.success(
-                    ChatReply(
-                        text = assistant?.optString("content").orEmpty(),
-                        provider = assistant?.optString("provider").orEmpty()
-                            .ifEmpty { run?.optString("provider").orEmpty() }
-                            .ifEmpty { "unknown" },
-                        model = assistant?.optString("model").orEmpty()
-                            .ifEmpty { run?.optString("model").orEmpty() }
-                            .ifEmpty { "unknown" },
-                        runStatus = run?.optString("status").orEmpty().ifEmpty { "unknown" }
+            val body = JSONObject().put("content", content).put("mode", mode).toString()
+            val headers = providerKey.trim().takeIf { it.isNotEmpty() }
+                ?.let { mapOf("X-Provider-Key" to it) }.orEmpty()
+            val json = JSONObject(
+                authenticatedRequest(baseUrl, token) { activeToken ->
+                    executeRequest(
+                        baseUrl,
+                        "/v1/conversations/${encodePath(conversationId)}/messages",
+                        "POST",
+                        activeToken,
+                        body,
+                        headers = headers
                     )
-                )
-            } finally {
-                conn.disconnect()
-            }
-        } catch (e: Exception) {
-            Result.failure(e.toBackendException())
-        }
+                }
+            )
+            val assistant = json.optJSONObject("assistant_message")
+            val run = json.optJSONObject("run")
+            ChatReply(
+                text = assistant?.optString("content").orEmpty(),
+                provider = assistant?.optString("provider").orEmpty()
+                    .ifEmpty { run?.optString("provider").orEmpty() }.ifEmpty { "unknown" },
+                model = assistant?.optString("model").orEmpty()
+                    .ifEmpty { run?.optString("model").orEmpty() }.ifEmpty { "unknown" },
+                runStatus = run?.optString("status").orEmpty().ifEmpty { "unknown" }
+            )
+        }.mapFailure()
     }
 
-    /**
-     * POST /v1/conversations/{id}/messages with `stream=true` — starts a
-     * background stream and returns the new run id immediately.
-     */
     suspend fun sendMessageStream(
         baseUrl: String,
         token: String,
@@ -482,53 +382,30 @@ object NabdbotApi {
         mode: String = "discussion",
         providerKey: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
-        try {
-            requireValidBaseUrl(baseUrl)
+        runCatching {
             if (conversationId.isBlank()) throw BackendException(0, "معرّف المحادثة فارغ.")
-            val conn = URL(
-                "${normalizeBaseUrl(baseUrl)}/v1/conversations/${encodePath(conversationId)}/messages"
-            ).openConnection() as HttpURLConnection
-            try {
-                conn.requestMethod = "POST"
-                conn.doOutput = true
-                conn.applyCommon(token)
-                val trimmedProviderKey = providerKey.trim()
-                if (trimmedProviderKey.isNotEmpty()) {
-                    conn.setRequestProperty("X-Provider-Key", trimmedProviderKey)
+            val body = JSONObject().put("content", content).put("mode", mode)
+                .put("stream", true).toString()
+            val headers = providerKey.trim().takeIf { it.isNotEmpty() }
+                ?.let { mapOf("X-Provider-Key" to it) }.orEmpty()
+            val json = JSONObject(
+                authenticatedRequest(baseUrl, token) { activeToken ->
+                    executeRequest(
+                        baseUrl,
+                        "/v1/conversations/${encodePath(conversationId)}/messages",
+                        "POST",
+                        activeToken,
+                        body,
+                        headers = headers
+                    )
                 }
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                val body = buildString {
-                    append("{\"content\":")
-                    append(jsonString(content))
-                    append(",\"mode\":")
-                    append(jsonString(mode))
-                    append(",\"stream\":true")
-                    append('}')
-                }
-                conn.outputStream.use { out ->
-                    out.write(body.toByteArray(Charsets.UTF_8))
-                }
-                val json = JSONObject(conn.executeBody())
-                val runId = json.optJSONObject("run")?.optString("id").orEmpty()
-                if (runId.isBlank()) {
-                    throw BackendException(0, "الخادم لم يُرجع معرّف تشغيل.")
-                }
-                Result.success(runId)
-            } finally {
-                conn.disconnect()
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(e.toBackendException())
-        }
+            )
+            json.optJSONObject("run")?.optString("id")?.takeIf { it.isNotBlank() }
+                ?: throw BackendException(0, "الخادم لم يُرجع معرّف تشغيل.")
+        }.mapFailure()
     }
 
-    /**
-     * Streams run events until a terminal event using `X-SSE-Ticket`.
-     * Callbacks are invoked in the caller's coroutine context (main thread in
-     * Compose). Terminal events invoke either [onDone] or [onError], not both.
-     */
+    /** Streams events with the one-time X-SSE-Ticket header and refreshes if either request is 401. */
     suspend fun streamEvents(
         baseUrl: String,
         token: String,
@@ -541,10 +418,12 @@ object NabdbotApi {
         coroutineScope {
             val readerJob = launch(Dispatchers.IO) {
                 try {
-                    requireValidBaseUrl(baseUrl)
                     if (runId.isBlank()) throw BackendException(0, "معرّف التشغيل فارغ.")
-                    readRunEventStream(baseUrl, token, runId) { event ->
-                        channel.trySend(event)
+                    authenticatedRequest(baseUrl, token) { activeToken ->
+                        readRunEventStream(baseUrl, activeToken, runId) { event ->
+                            channel.trySend(event)
+                        }
+                        Unit
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -571,18 +450,201 @@ object NabdbotApi {
                         }
                     }
                 }
-                if (!settled) {
-                    onError(BackendException(0, "انقطع اتصال البث قبل اكتمال الرد."))
-                }
+                if (!settled) onError(BackendException(0, "انقطع اتصال البث قبل اكتمال الرد."))
             } finally {
                 readerJob.cancel()
             }
         }
     }
 
-    private fun requireValidBaseUrl(baseUrl: String) {
-        if (normalizeBaseUrl(baseUrl).isEmpty()) {
-            throw BackendException(0, "عنوان الخادم الخلفي غير مضبوط.")
+    private suspend fun <T> authenticatedRequest(
+        baseUrl: String,
+        originalToken: String,
+        request: (accessToken: String) -> T
+    ): T {
+        val store = sessionStore
+        val initialSession = store?.readSession()
+        if (store == null) {
+            return request(originalToken)
+        }
+        if (initialSession == null) {
+            return try {
+                request(originalToken)
+            } catch (error: BackendException) {
+                if (error.code == 401 || error.code == 403) invalidateSession(store)
+                throw error
+            }
+        }
+        val requestToken = if (originalToken == initialSession.accessToken) {
+            originalToken
+        } else {
+            initialSession.accessToken
+        }
+        try {
+            return request(requestToken)
+        } catch (error: BackendException) {
+            if (error.code == 403) {
+                invalidateSession(store)
+                throw error
+            }
+            if (error.code != 401) throw error
+        }
+
+        val refreshed = refreshMutex.withLock {
+            val current = store.readSession()
+            when {
+                current == null -> null
+                current.accessToken != requestToken -> current
+                else -> runCatching { rotateSession(baseUrl, store, current) }
+                    .getOrElse {
+                        invalidateSession(store)
+                        null
+                    }
+            }
+        } ?: throw BackendException(401, "انتهت جلسة الدخول. سجّل الدخول مجدداً.")
+
+        return try {
+            request(refreshed.accessToken)
+        } catch (error: BackendException) {
+            if (error.code == 401 || error.code == 403) invalidateSession(store)
+            throw error
+        }
+    }
+
+    /** Must be called while holding [refreshMutex]; refresh token rotation is persisted atomically. */
+    private fun rotateSession(
+        baseUrl: String,
+        store: SecureSessionStore,
+        oldSession: UserSession
+    ): UserSession {
+        val body = JSONObject().put("refresh_token", oldSession.refreshToken).toString()
+        val json = JSONObject(executeRequest(baseUrl, "/v1/auth/refresh", "POST", body = body))
+        val response = parseTokenResponse(json)
+        val rotated = oldSession.copy(
+            accessToken = response.accessToken,
+            refreshToken = response.refreshToken,
+            expiresAtEpochMillis = System.currentTimeMillis() + response.expiresInSeconds * 1_000L,
+            refreshExpiresAt = response.refreshExpiresAt
+        )
+        if (!store.saveSession(rotated)) throw BackendException(0, "تعذّر حفظ الجلسة الآمنة.")
+        sessionUpdatedListener?.invoke(rotated)
+        return rotated
+    }
+
+    private fun invalidateSession(store: SecureSessionStore) {
+        store.clear()
+        unauthenticatedListener?.invoke()
+    }
+
+    private fun readRunEventStream(
+        baseUrl: String,
+        token: String,
+        runId: String,
+        onEvent: (SseEvent) -> Unit
+    ) {
+        val ticket = executeRequest(
+            baseUrl,
+            "/v1/runs/${encodePath(runId)}/stream-ticket",
+            "POST",
+            bearerToken = token,
+            body = ""
+        ).let { JSONObject(it).optString("ticket") }
+        if (ticket.isBlank()) throw BackendException(0, "الخادم لم يُرجع تذكرة بث صالحة.")
+        val connection = URL(
+            "${normalizeBaseUrl(baseUrl)}/v1/runs/${encodePath(runId)}/events"
+        ).openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = "GET"
+            connection.connectTimeout = CONNECT_TIMEOUT_MS
+            connection.readTimeout = READ_TIMEOUT_MS
+            connection.setRequestProperty("Accept", "text/event-stream")
+            connection.setRequestProperty("X-SSE-Ticket", ticket)
+            if (token.isNotBlank()) connection.setRequestProperty("Authorization", "Bearer $token")
+            val status = connection.responseCode
+            if (status !in 200..299) {
+                val errorBody = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                val apiCode = runCatching { JSONObject(errorBody).errorCode() }.getOrNull()
+                throw BackendException(status, httpErrorMessage(status, apiCode), apiCode)
+            }
+            connection.inputStream.bufferedReader().use { reader ->
+                var eventType: String? = null
+                val data = StringBuilder()
+                fun dispatch(): Boolean {
+                    val parsed = if (data.isNotBlank()) parseSseEvent(eventType.orEmpty(), data.toString()) else null
+                    eventType = null
+                    data.setLength(0)
+                    if (parsed != null) {
+                        onEvent(parsed)
+                        return parsed is SseEvent.Completed || parsed is SseEvent.Failed
+                    }
+                    return false
+                }
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    when {
+                        line.isEmpty() -> if (dispatch()) break
+                        line.startsWith("event:") -> eventType = line.removePrefix("event:").trim()
+                        line.startsWith("data:") -> {
+                            if (data.isNotEmpty()) data.append('\n')
+                            data.append(line.removePrefix("data:").trim())
+                        }
+                    }
+                }
+                dispatch()
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun parseConversation(json: JSONObject) = ConversationSummary(
+        id = json.optString("id"),
+        title = json.optString("title").ifEmpty { "محادثة" },
+        defaultMode = json.optString("default_mode").ifEmpty { "discussion" },
+        createdAt = json.optString("created_at"),
+        updatedAt = json.optString("updated_at")
+    )
+
+    private fun parseConversationMessage(json: JSONObject) = ConversationMessage(
+        id = json.optString("id"),
+        role = json.optString("role"),
+        content = json.optString("content"),
+        provider = json.optNullableString("provider"),
+        model = json.optNullableString("model"),
+        createdAt = json.optString("created_at")
+    )
+
+    private fun parseTokenResponse(json: JSONObject): OidcTokenResponse {
+        val access = json.optString("access_token")
+        val refresh = json.optString("refresh_token")
+        val expiresIn = json.optLong("expires_in", 0L)
+        val refreshExpiry = json.optString("refresh_expires_at")
+        if (json.optString("token_type") != "Bearer" || access.isBlank() || refresh.isBlank() ||
+            expiresIn <= 0L || refreshExpiry.isBlank()
+        ) {
+            throw BackendException(0, "استجابة تسجيل الدخول غير صالحة.")
+        }
+        return OidcTokenResponse(access, expiresIn, refresh, refreshExpiry)
+    }
+
+    private fun parseSseEvent(eventType: String, data: String): SseEvent? {
+        if (eventType == "heartbeat" || data.isBlank()) return null
+        val json = runCatching { JSONObject(data) }.getOrNull() ?: return null
+        return when (eventType) {
+            "message.delta" -> json.optString("text").takeIf { it.isNotEmpty() }?.let(SseEvent::Delta)
+            "run.completed" -> SseEvent.Completed(
+                json.optString("provider").ifEmpty { "unknown" },
+                json.optString("model").ifEmpty { "unknown" }
+            )
+            "run.failed" -> SseEvent.Failed(
+                BackendException(0, json.optString("message").ifEmpty { "فشل توليد الرد." })
+            )
+            else -> null
         }
     }
 }
+
+private fun <T> Result<T>.mapFailure(): Result<T> = fold(
+    onSuccess = { Result.success(it) },
+    onFailure = { Result.failure(it.toBackendException()) }
+)

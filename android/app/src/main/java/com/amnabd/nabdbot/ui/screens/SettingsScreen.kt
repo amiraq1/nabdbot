@@ -52,9 +52,11 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import com.amnabd.nabdbot.BuildConfig
 import com.amnabd.nabdbot.data.BackendException
 import com.amnabd.nabdbot.data.BackendSettings
 import com.amnabd.nabdbot.data.NabdbotApi
+import com.amnabd.nabdbot.data.UserSession
 import com.amnabd.nabdbot.ui.theme.NabdbotSpacing
 import com.amnabd.nabdbot.ui.theme.NabdbotTheme
 
@@ -64,6 +66,9 @@ fun SettingsScreen(
     isRtl: Boolean,
     onToggleDarkTheme: (Boolean) -> Unit,
     onToggleRtl: (Boolean) -> Unit,
+    session: UserSession?,
+    onLogout: () -> Unit,
+    onDeveloperSettingsChanged: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -126,22 +131,38 @@ fun SettingsScreen(
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = if (isRtl) "حساب العرض التجريبي" else "Demo Account",
+                        text = session?.displayName?.takeIf { it.isNotBlank() }
+                            ?: if (session != null) {
+                                if (isRtl) "حساب Google" else "Google account"
+                            } else {
+                                if (isRtl) "جلسة مطوّر" else "Developer session"
+                            },
                         style = MaterialTheme.typography.titleMedium,
                         color = colorScheme.onSurface
                     )
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         Text(
-                            text = "demo.user@example.com",
+                            text = session?.email.orEmpty().ifBlank {
+                                if (isRtl) "جلسة تطوير محلية" else "Local development session"
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = colorScheme.onSurfaceVariant
                         )
                     }
                     Text(
-                        text = if (isRtl) "جلسة محلية — دون اتصال بالشبكة" else "Local session — offline demo",
+                        text = if (session != null) {
+                            if (isRtl) "جلسة دخول آمنة" else "Secure signed-in session"
+                        } else {
+                            if (isRtl) "بيانات تطوير — وضع Debug فقط" else "Developer credentials — Debug only"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = colorScheme.secondary
                     )
+                    if (session != null) {
+                        TextButton(onClick = onLogout) {
+                            Text(if (isRtl) "تسجيل الخروج" else "Log out")
+                        }
+                    }
                 }
             }
         }
@@ -266,9 +287,9 @@ fun SettingsScreen(
                 }
                 Text(
                     text = if (isRtl) {
-                        "عنوان الخادم الخلفي ورمز المطوّر المحلي (لا تُسجَّل أي قيمة في السجلات)."
+                        "عنوان الخادم الخلفي. تُتاح بيانات المطوّر فقط في إصدارات Debug."
                     } else {
-                        "Backend base URL and local dev token (never logged)."
+                        "Backend base URL. Developer credentials are available in Debug builds only."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = colorScheme.onSurfaceVariant
@@ -302,6 +323,7 @@ fun SettingsScreen(
                         .heightIn(min = NabdbotSpacing.minTouchTarget)
                 )
 
+                if (BuildConfig.DEBUG) {
                 OutlinedTextField(
                     value = devToken,
                     onValueChange = { devToken = it },
@@ -373,6 +395,7 @@ fun SettingsScreen(
                         .fillMaxWidth()
                         .heightIn(min = NabdbotSpacing.minTouchTarget)
                 )
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -386,6 +409,7 @@ fun SettingsScreen(
                             baseUrl = backendSettings.baseUrl
                             devToken = backendSettings.devToken
                             providerKey = backendSettings.providerKey
+                            onDeveloperSettingsChanged()
                             testResult = if (ok) {
                                 if (isRtl) "تم حفظ إعدادات الخادم." else "Backend settings saved."
                             } else {
@@ -408,7 +432,8 @@ fun SettingsScreen(
                     OutlinedButton(
                         onClick = {
                             val url = baseUrl.trim().trimEnd('/')
-                            val token = devToken
+                            val token = session?.accessToken
+                                ?: if (BuildConfig.DEBUG) backendSettings.devToken else ""
                             if (url.isEmpty()) {
                                 testResultIsError = true
                                 testResult = if (isRtl) {
