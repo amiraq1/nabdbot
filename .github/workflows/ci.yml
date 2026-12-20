@@ -172,6 +172,7 @@ jobs:
       - name: Apply migrations and run strict RLS isolation tests
         env:
           PGPASSWORD: ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
+          PYTHONPATH: backend
           NABDBOT_STRICT_DB_TESTS: "1"
         run: |
           if ! command -v psql >/dev/null 2>&1; then

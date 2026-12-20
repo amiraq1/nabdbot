@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+export PYTHONPATH="${REPO_ROOT}/backend${PYTHONPATH:+:${PYTHONPATH}}"
 MIGRATIONS_DIR="${REPO_ROOT}/backend/db/migrations"
 TEST_DIR="${REPO_ROOT}/backend/tests/db"
 TEST_FILES=(
