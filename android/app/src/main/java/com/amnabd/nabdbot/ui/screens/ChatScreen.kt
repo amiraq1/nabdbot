@@ -56,10 +56,12 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.amnabd.nabdbot.BuildConfig
 import com.amnabd.nabdbot.data.BackendException
 import com.amnabd.nabdbot.data.BackendSettings
 import com.amnabd.nabdbot.data.ConversationSummary
 import com.amnabd.nabdbot.data.NabdbotApi
+import com.amnabd.nabdbot.data.UserSession
 import com.amnabd.nabdbot.ui.theme.NabdbotSpacing
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -100,11 +102,14 @@ private fun formatConversationDate(raw: String): String {
 @Composable
 fun ChatScreen(
     isRtl: Boolean,
+    session: UserSession?,
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val context = LocalContext.current
     val backendSettings = remember { BackendSettings(context) }
+    val accessToken = session?.accessToken ?: if (BuildConfig.DEBUG) backendSettings.devToken else ""
+    val developerProviderKey = if (BuildConfig.DEBUG) backendSettings.providerKey else ""
     val scope = rememberCoroutineScope()
 
     var mode by rememberSaveable { mutableStateOf(ChatMode.DISCUSSION) }
@@ -137,10 +142,9 @@ fun ChatScreen(
     fun refreshConversations() {
         val baseUrl = backendBaseUrl
         if (baseUrl.isBlank() || isLoadingConversations) return
-        val token = backendSettings.devToken
         scope.launch {
             isLoadingConversations = true
-            val result = NabdbotApi.listConversations(baseUrl, token)
+            val result = NabdbotApi.listConversations(baseUrl, accessToken)
             isLoadingConversations = false
             result.fold(
                 onSuccess = { items ->
@@ -164,12 +168,11 @@ fun ChatScreen(
         if (isSending || isLoadingMessages) return
         val baseUrl = backendBaseUrl
         if (baseUrl.isBlank()) return
-        val token = backendSettings.devToken
         isLoadingMessages = true
         historyError = null
         errorMessage = null
         scope.launch {
-            val result = NabdbotApi.getMessages(baseUrl, token, conversation.id)
+            val result = NabdbotApi.getMessages(baseUrl, accessToken, conversation.id)
             isLoadingMessages = false
             result.fold(
                 onSuccess = { items ->
@@ -204,11 +207,10 @@ fun ChatScreen(
         if (isSending || deletingConversationId != null) return
         val baseUrl = backendBaseUrl
         if (baseUrl.isBlank()) return
-        val token = backendSettings.devToken
         deletingConversationId = conversation.id
         historyError = null
         scope.launch {
-            val result = NabdbotApi.deleteConversation(baseUrl, token, conversation.id)
+            val result = NabdbotApi.deleteConversation(baseUrl, accessToken, conversation.id)
             deletingConversationId = null
             result.fold(
                 onSuccess = {
@@ -251,8 +253,8 @@ fun ChatScreen(
             return
         }
 
-        val token = backendSettings.devToken
-        val providerKey = backendSettings.providerKey
+        val token = accessToken
+        val providerKey = developerProviderKey
         val sendMode = mode.name.lowercase()
         val requestId = UUID.randomUUID().toString()
         val assistantId = "assistant-$requestId"
