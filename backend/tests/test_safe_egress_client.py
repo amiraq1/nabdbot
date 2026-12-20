@@ -33,6 +33,10 @@ class _Handler(BaseHTTPRequestHandler):
         callback = self.server.routes[self.path]  # type: ignore[attr-defined,index]
         callback(self)  # type: ignore[operator]
 
+    def do_HEAD(self) -> None:
+        callback = self.server.routes[self.path]  # type: ignore[attr-defined,index]
+        callback(self)  # type: ignore[operator]
+
     def log_message(self, *_: object) -> None:
         pass
 
@@ -249,6 +253,24 @@ class TestSafeEgressClient(unittest.TestCase):
         self.assertEqual(response.url, "http://public.example/done")
         self.assertEqual(len(self.connect_attempts), 2)
         self.assertTrue(all(ip == "93.184.216.34" for ip, _ in self.connect_attempts))
+
+    def test_head_returns_headers_without_reading_a_body(self) -> None:
+        def head(handler: BaseHTTPRequestHandler) -> None:
+            self.assertEqual(handler.command, "HEAD")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/plain")
+            handler.send_header("Content-Length", "12")
+            handler.end_headers()
+
+        self.server.routes["/head"] = head
+        client = self._client()
+        with client:
+            response = client.fetch("http://public.example/head", method="HEAD")
+            with self.assertRaises(ValueError):
+                client.fetch("http://public.example/head", method="POST")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.body, b"")
+        self.assertEqual(len(self.connect_attempts), 1)
 
 
 if __name__ == "__main__":

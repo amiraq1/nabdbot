@@ -8,6 +8,13 @@ import logging
 from .config import WorkerSettings
 from .runtime import ApprovalExecutor, ToolRegistry, WorkerRuntime
 from .store import PostgresWorkerStore
+from .web_fetch import WebFetchHandler
+
+
+def build_tool_registry() -> ToolRegistry:
+    tools = ToolRegistry()
+    tools.register("web_fetch", 1, WebFetchHandler())
+    return tools
 
 
 def main() -> None:
@@ -15,7 +22,7 @@ def main() -> None:
     settings = WorkerSettings.from_env()
     store = PostgresWorkerStore(settings)
     store.verify_runtime_role()
-    tools = ToolRegistry()
+    tools = build_tool_registry()
     runtime = WorkerRuntime(store, ApprovalExecutor(store, tools), batch_size=settings.batch_size)
     logging.getLogger(__name__).info(
         "Worker runtime started (id=%s); tool handlers registered=%d",

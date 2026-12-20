@@ -12,6 +12,7 @@ from worker.config import WorkerSettings
 from worker.runtime import (
     ApprovalExecutor,
     ExecutionDisposition,
+    ToolExecutionFailure,
     ToolExecutionResult,
     ToolRegistry,
     WorkerRuntime,
@@ -102,6 +103,7 @@ class _FakeStore:
         self.audit = list(audit or [])
         self.failed: list[str] = []
         self.unresolved: list[str] = []
+        self.classified_failures: list[dict[str, Any]] = []
         self.consumes = 0
         self.completed = 0
 
@@ -121,6 +123,10 @@ class _FakeStore:
     def complete_approval_success(self, **kwargs: Any) -> None:
         self.completed += 1
         self.audit.append(("outcome", "success"))
+
+    def complete_approval_failure(self, **kwargs: Any) -> None:
+        self.classified_failures.append(kwargs)
+        self.audit.append(("outcome", kwargs["outcome"]))
 
     def mark_run_failed(self, *, approval: ApprovalRecord, error_code: str, **kwargs: Any) -> None:
         self.failed.append(error_code)
@@ -226,6 +232,30 @@ def test_tool_error_after_consumption_is_unresolved_and_not_retried() -> None:
         assert len(handler.calls) == 1
         assert store.unresolved == [approval.id]
         assert store.completed == 0
+
+    asyncio.run(scenario())
+
+
+def test_classified_tool_failure_records_outcome_and_does_not_retry() -> None:
+    async def scenario() -> None:
+        approval = _approval()
+        store = _FakeStore(approval)
+        handler = _FakeHandler(
+            error=ToolExecutionFailure(
+                outcome="denied",
+                error_code="SSRF_BLOCKED_IP",
+                audit_metadata={"classification": "permanent_policy_denial"},
+            )
+        )
+
+        result = await _executor(store, handler).handle(_item(approval))
+
+        assert result == ExecutionDisposition("delivered")
+        assert len(handler.calls) == 1
+        assert store.classified_failures[0]["outcome"] == "denied"
+        assert store.classified_failures[0]["error_code"] == "SSRF_BLOCKED_IP"
+        assert store.audit[-1] == ("outcome", "denied")
+        assert store.unresolved == []
 
     asyncio.run(scenario())
 

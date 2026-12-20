@@ -310,9 +310,11 @@ class PostgresWorkerStore:
         approval: ApprovalRecord,
         correlation_id: str,
         request_id: str | None = None,
+        audit_metadata: dict[str, Any] | None = None,
     ) -> None:
         from psycopg.types.json import Jsonb
 
+        metadata = {**(audit_metadata or {}), "tool_name": approval.tool_name}
         with self._transaction(user_id=approval.user_id) as conn:
             conn.execute(
                 """
@@ -327,7 +329,7 @@ class PostgresWorkerStore:
                     approval.run_id,
                     approval.id,
                     approval.idempotency_key,
-                    Jsonb({"tool_name": approval.tool_name}),
+                    Jsonb(metadata),
                     request_id,
                 ),
             )
@@ -347,6 +349,68 @@ class PostgresWorkerStore:
                 # PostgreSQL did not accept the run transition. The runtime will lock
                 # the approval as unresolved and will not execute it a second time.
                 raise WorkerStoreError("Worker run finalization was not applied")
+
+    def complete_approval_failure(
+        self,
+        *,
+        approval: ApprovalRecord,
+        correlation_id: str,
+        outcome: str,
+        error_code: str,
+        audit_metadata: dict[str, Any] | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        """Record a bounded denied/error outcome and fail the run in one transaction."""
+        from psycopg.types.json import Jsonb
+
+        if outcome not in {"denied", "error"}:
+            raise ValueError("approval failure outcome must be denied or error")
+        if (
+            not isinstance(error_code, str)
+            or not 1 <= len(error_code) <= 64
+            or any(char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for char in error_code)
+        ):
+            raise ValueError("approval failure error_code must be a short uppercase code")
+        metadata = {
+            **(audit_metadata or {}),
+            "error_code": error_code,
+            "tool_name": approval.tool_name,
+        }
+        event_payload = {
+            "approval_id": approval.id,
+            "error_code": error_code,
+            "outcome": outcome,
+        }
+
+        with self._transaction(user_id=approval.user_id) as conn:
+            conn.execute(
+                """
+                SELECT * FROM public.record_audit_outcome(
+                    %s, %s, 'outcome', 'worker', 'approval.execute',
+                    'tool_call', %s, %s, %s, %s, %s, %s
+                )
+                """,
+                (
+                    correlation_id,
+                    outcome,
+                    approval.id,
+                    approval.run_id,
+                    approval.id,
+                    approval.idempotency_key,
+                    Jsonb(metadata),
+                    request_id,
+                ),
+            )
+            finalized = conn.execute(
+                """
+                SELECT public.finalize_worker_run(
+                    %s, 'failed', %s, 'approval.execution_failed', %s
+                ) AS finalized
+                """,
+                (approval.run_id, error_code, Jsonb(event_payload)),
+            ).fetchone()
+            if finalized is None or not finalized["finalized"]:
+                raise WorkerStoreError("Worker failure finalization was not applied")
 
     def mark_run_failed(
         self,
