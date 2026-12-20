@@ -249,6 +249,7 @@ class SafeEgressClient:
         target: ValidatedURL,
         dns: DNSResolutionResult,
         deadline: float,
+        method: str,
     ) -> tuple[http.client.HTTPResponse, _PinnedHTTPConnection]:
         remaining = self._remaining(deadline)
         connection = _PinnedHTTPConnection(
@@ -267,7 +268,7 @@ class SafeEgressClient:
         if parsed.query:
             path += "?" + parsed.query
         try:
-            connection.putrequest("GET", path, skip_host=True, skip_accept_encoding=True)
+            connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
             connection.putheader("Host", self._host_header(target))
             connection.putheader("Accept", "*/*")
             connection.putheader("Accept-Encoding", "gzip, deflate")
@@ -321,15 +322,17 @@ class SafeEgressClient:
             yield chunk
             self._remaining(deadline)
 
-    def fetch(self, url: str) -> SafeEgressResponse:
-        """Fetch one URL and return a fully buffered, policy-limited response."""
+    def fetch(self, url: str, *, method: str = "GET") -> SafeEgressResponse:
+        """Fetch one URL using GET or HEAD through the pinned, policy-limited path."""
+        if type(method) is not str or method not in {"GET", "HEAD"}:
+            raise ValueError("Outbound method must be GET or HEAD")
         deadline = time.monotonic() + self.policy.request_timeout_seconds
         current = validate_url(url, policy=self.policy)
         dns = self._resolve_initial(current, deadline)
         redirects = 0
 
         while True:
-            response, connection = self._open_response(current, dns, deadline)
+            response, connection = self._open_response(current, dns, deadline, method)
             raw_headers = tuple(response.getheaders())
             locations = [value for name, value in raw_headers if name.lower() == "location"]
             if response.status in self._REDIRECT_STATUSES and locations:
@@ -360,13 +363,18 @@ class SafeEgressClient:
                     (value for name, value in raw_headers if name.lower() == "content-length"),
                     None,
                 )
-                body = decompress_with_limit(
-                    self._body_chunks(response, connection, deadline),
-                    content_type=content_type,
-                    content_encoding=content_encoding,
-                    content_length=content_length,
-                    policy=self.policy,
-                )
+                if method == "HEAD":
+                    # HEAD exposes representation headers but has no response body;
+                    # Content-Length remains validated as an advertised size bound.
+                    body = b""
+                else:
+                    body = decompress_with_limit(
+                        self._body_chunks(response, connection, deadline),
+                        content_type=content_type,
+                        content_encoding=content_encoding,
+                        content_length=content_length,
+                        policy=self.policy,
+                    )
                 self._remaining(deadline)
                 return SafeEgressResponse(
                     status_code=response.status,
@@ -378,8 +386,8 @@ class SafeEgressClient:
             finally:
                 connection.close()
 
-    async def fetch_async(self, url: str) -> SafeEgressResponse:
+    async def fetch_async(self, url: str, *, method: str = "GET") -> SafeEgressResponse:
         """Async convenience wrapper; blocking sockets run outside the event loop."""
         import asyncio
 
-        return await asyncio.to_thread(self.fetch, url)
+        return await asyncio.to_thread(self.fetch, url, method=method)

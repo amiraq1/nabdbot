@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import inspect
+import json
 import logging
 from typing import Any, Protocol
 import uuid
@@ -13,13 +14,55 @@ from .action_hash import compute_action_hash
 from .store import OutboxItem, PostgresWorkerStore
 
 logger = logging.getLogger(__name__)
+MAX_TOOL_AUDIT_METADATA_BYTES = 16 * 1024
+
+
+def _validate_audit_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
+    if metadata is None:
+        return {}
+    if type(metadata) is not dict:
+        raise TypeError("tool audit metadata must be an object")
+    try:
+        encoded = json.dumps(
+            metadata, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise ValueError("tool audit metadata must be valid UTF-8 JSON") from exc
+    if len(encoded) > MAX_TOOL_AUDIT_METADATA_BYTES:
+        raise ValueError("tool audit metadata exceeds its storage bound")
+    return metadata
 
 
 @dataclass(frozen=True, slots=True)
 class ToolExecutionResult:
-    """Minimal execution acknowledgement; tool output is intentionally not persisted."""
+    """Execution acknowledgement with a strictly bounded, sanitized audit result."""
 
     completed: bool = True
+    audit_metadata: dict[str, Any] | None = None
+
+
+class ToolExecutionFailure(RuntimeError):
+    """A sanitized, classified tool failure safe to record as a final audit outcome."""
+
+    def __init__(
+        self,
+        *,
+        outcome: str,
+        error_code: str,
+        audit_metadata: dict[str, Any] | None = None,
+    ) -> None:
+        if outcome not in {"denied", "error"}:
+            raise ValueError("tool failure outcome must be denied or error")
+        if (
+            not isinstance(error_code, str)
+            or not 1 <= len(error_code) <= 64
+            or any(char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for char in error_code)
+        ):
+            raise ValueError("tool failure error_code must be a short uppercase code")
+        self.outcome = outcome
+        self.error_code = error_code
+        self.audit_metadata = _validate_audit_metadata(audit_metadata)
+        super().__init__(error_code)
 
 
 class ToolHandler(Protocol):
@@ -196,6 +239,44 @@ class ApprovalExecutor:
                 raise TypeError("tool handler must return ToolExecutionResult or None")
             if result is not None and not result.completed:
                 raise RuntimeError("tool handler did not confirm completion")
+            result_metadata = _validate_audit_metadata(
+                result.audit_metadata if result is not None else None
+            )
+        except ToolExecutionFailure as exc:
+            logger.warning(
+                "Tool execution ended with a classified outcome for outbox item %s (%s)",
+                item.id,
+                exc.error_code,
+            )
+            try:
+                self.store.complete_approval_failure(
+                    approval=active_approval,
+                    correlation_id=correlation_id,
+                    request_id=request_id,
+                    outcome=exc.outcome,
+                    error_code=exc.error_code,
+                    audit_metadata=exc.audit_metadata,
+                )
+            except Exception as state_exc:
+                logger.error(
+                    "Could not persist classified tool failure for outbox item %s (%s)",
+                    item.id,
+                    type(state_exc).__name__,
+                )
+                try:
+                    self.store.mark_run_unresolved(
+                        approval=active_approval,
+                        correlation_id=correlation_id,
+                        request_id=request_id,
+                    )
+                except Exception as unresolved_exc:
+                    logger.error(
+                        "Could not persist unresolved approval state for outbox item %s (%s)",
+                        item.id,
+                        type(unresolved_exc).__name__,
+                    )
+                return ExecutionDisposition("failed")
+            return ExecutionDisposition("delivered")
         except Exception as exc:
             # Once consumed, an external effect may have happened. Never execute the same
             # approval again unless audit reconciliation proves a successful outcome.
@@ -223,6 +304,7 @@ class ApprovalExecutor:
                 approval=active_approval,
                 correlation_id=correlation_id,
                 request_id=request_id,
+                audit_metadata=result_metadata,
             )
         except Exception as exc:
             logger.warning(
