@@ -91,6 +91,7 @@ class TestBackendSlice1API(unittest.TestCase):
             nomask_api_key=nomask_api_key,
             dev_bearer_token=dev_bearer_token,
             allow_localhost_dev_no_auth=allow_localhost_dev_no_auth,
+            app_env="test",
             timings_path=TIMINGS_FILE,
         )
 
@@ -136,6 +137,37 @@ class TestBackendSlice1API(unittest.TestCase):
                 "/v1/conversations", headers={"Authorization": "Bearer expected-token"}
             )
             self.assertEqual(r_ok.status_code, 200)
+
+    def test_422_validation_errors_never_reflect_auth_credentials(self) -> None:
+        app = create_app(settings=self._make_settings())
+        refresh_token = "sentinel-refresh-token"
+        oidc_code = "synthetic-oidc-code-must-not-echo"
+        oidc_state = "synthetic-oidc-state-must-not-echo-0001"
+        code_verifier = "synthetic-verifier-must-not-echo"
+
+        with TestClient(app) as client:
+            refresh_response = client.post(
+                "/v1/auth/refresh", json={"refresh_token": refresh_token}
+            )
+            self.assertEqual(refresh_response.status_code, 422)
+            self.assertIn("REQUEST_VALIDATION_ERROR", refresh_response.text)
+            self.assertNotIn(refresh_token, refresh_response.text)
+            self.assertNotIn('"input"', refresh_response.text)
+
+            oidc_response = client.post(
+                "/v1/auth/oidc/exchange",
+                json={
+                    "code": oidc_code,
+                    "state": oidc_state,
+                    "code_verifier": code_verifier,
+                    "redirect_uri": "com.nabdbot.app:/oauth2redirect",
+                },
+            )
+            self.assertEqual(oidc_response.status_code, 422)
+            self.assertIn("REQUEST_VALIDATION_ERROR", oidc_response.text)
+            for submitted_value in (oidc_code, oidc_state, code_verifier):
+                self.assertNotIn(submitted_value, oidc_response.text)
+            self.assertNotIn('"input"', oidc_response.text)
 
     def test_auth_unset_token_requires_explicit_localhost_dev_flag(self) -> None:
         # Fail-closed when token is unset and localhost dev flag is False

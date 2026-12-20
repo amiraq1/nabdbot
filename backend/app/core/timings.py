@@ -61,12 +61,18 @@ class SSETimings(_StrictModel):
 
 class ModelGatewayTimings(_StrictModel):
     request_timeout_seconds: StrictInt = Field(ge=10, le=60)
+    total_stream_timeout_seconds: StrictInt = Field(ge=10, le=600)
+    max_stream_output_bytes: StrictInt = Field(65536, ge=65536, le=4194304)
     max_retries: StrictInt = Field(ge=0, le=3)
     retry_delays_seconds: list[StrictInt] = Field(min_length=0, max_length=3)
     allow_paid_fallback: StrictBool
 
     @model_validator(mode="after")
     def _validate_gateway_invariants(self) -> ModelGatewayTimings:
+        if self.total_stream_timeout_seconds < self.request_timeout_seconds:
+            raise ValueError(
+                "model_gateway.total_stream_timeout_seconds must be >= request_timeout_seconds"
+            )
         for delay in self.retry_delays_seconds:
             if delay < 1 or delay > 10:
                 raise ValueError(

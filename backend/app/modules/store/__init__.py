@@ -1,4 +1,4 @@
-"""In-memory dev store for FastAPI Slice 1 (PostgreSQL + RLS wiring is next)."""
+"""Development in-memory and production PostgreSQL store implementations."""
 
 from .memory_store import (
     ConversationRecord,
@@ -9,10 +9,20 @@ from .memory_store import (
     SSETicketError,
     SSETicketRecord,
 )
+from .postgres_store import (
+    OIDCChallengeError,
+    PostgresConfigurationError,
+    PostgresStore,
+    SessionLimitError,
+)
 
 __all__ = [
     "ConversationRecord",
     "InMemoryStore",
+    "PostgresConfigurationError",
+    "PostgresStore",
+    "OIDCChallengeError",
+    "SessionLimitError",
     "MessageRecord",
     "RunEventRecord",
     "RunRecord",
