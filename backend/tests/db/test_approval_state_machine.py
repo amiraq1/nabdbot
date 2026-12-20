@@ -36,7 +36,7 @@ import uuid
 import pytest
 from psycopg import errors as pg_errors
 
-from test_approvals_gateway import (  # noqa: F401  (fixture is re-exported for pytest)
+from test_approvals_gateway import (
     CONSUME_SQL,
     _connect,
     _consume,
@@ -48,7 +48,6 @@ from test_approvals_gateway import (  # noqa: F401  (fixture is re-exported for 
     _sha256_hex,
     _tenant_approval,
     psycopg,
-    seeded_gateway_tenants,
 )
 
 RUNTIME_DSNS = ("NABDBOT_TEST_APP_DSN", "NABDBOT_TEST_WORKER_DSN")
@@ -1086,7 +1085,6 @@ def test_postgres_restart_preserves_privileges_triggers_and_state(
         with pytest.raises((pg_errors.DataException, pg_errors.CheckViolation)):
             with owner.transaction():
                 _move(owner, user_a, ap["id"], "approved")
-
 
 
 

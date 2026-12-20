@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -169,9 +170,17 @@ class ApiContext:
 
 
 @pytest.fixture()
-def pg_api() -> Any:
+def pg_api(tmp_path: Path) -> Any:
     app_dsn = _dsn("NABDBOT_TEST_APP_DSN")
     owner_dsn = _dsn("NABDBOT_TEST_OWNER_DSN")
+    timings = json.loads(
+        (Path(__file__).resolve().parents[3] / "config" / "timings.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    timings["api_limits"]["auth_and_ticket_rate_limit_per_minute"] = 30
+    timings_path = tmp_path / "timings.json"
+    timings_path.write_text(json.dumps(timings), encoding="utf-8")
     settings = Settings(
         # Exercise PostgreSQL/RLS API behavior locally without requiring TLS on the test server.
         # Production startup and its strict TLS contract are covered by focused config tests.
@@ -181,6 +190,7 @@ def pg_api() -> Any:
         oidc_redirect_uris=(REDIRECT_URI,),
         jwt_secret="test-only-jwt-signing-secret-with-at-least-32-bytes",
         nomask_api_key="test-only-provider-key",
+        timings_path=timings_path,
     )
     store = PostgresStore.from_settings(settings)
     oidc = FakeOIDCProvider()

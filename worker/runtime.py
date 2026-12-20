@@ -10,7 +10,7 @@ from typing import Any, Protocol
 import uuid
 
 from .action_hash import compute_action_hash
-from .store import ApprovalRecord, OutboxItem, PostgresWorkerStore
+from .store import OutboxItem, PostgresWorkerStore
 
 logger = logging.getLogger(__name__)
 

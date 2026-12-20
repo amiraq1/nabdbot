@@ -18,10 +18,12 @@ from fastapi import Depends, FastAPI, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.background import BackgroundTask
 
 from app.core.auth import AuthContext, authenticate_request, require_auth
 from app.core.config import Settings
 from app.core.errors import APIError, error_response
+from app.core.runtime_limits import RateClass, RuntimeLimits
 from app.core.oidc import (
     GoogleOIDCClient,
     OIDCProvider,
@@ -431,14 +433,23 @@ class _BodyTooLargeError(Exception):
 
 
 class _RequestContextMiddleware:
-    """Pure ASGI middleware for X-Request-ID and max JSON body enforcement.
+    """Pure ASGI middleware for request IDs, bounded bodies, and API rate limits.
 
     Pure ASGI avoids BaseHTTPMiddleware buffering on SSE StreamingResponse.
     """
 
-    def __init__(self, app: Any, *, max_body_bytes: int) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        max_body_bytes: int,
+        settings: Settings,
+        runtime_limits: RuntimeLimits,
+    ) -> None:
         self.app = app
         self.max_body_bytes = max_body_bytes
+        self.settings = settings
+        self.runtime_limits = runtime_limits
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -487,6 +498,43 @@ class _RequestContextMiddleware:
                 headers.append((b"x-request-id", request_id.encode("ascii")))
                 message = {**message, "headers": headers}
             await send(message)
+
+        path = scope.get("path", "")
+        rate_class: RateClass | None = None
+        if path.startswith("/v1/auth/") or path.endswith(
+            ("/sse-ticket", "/stream-ticket", "/events")
+        ):
+            rate_class = "auth_and_ticket"
+        elif path.startswith("/v1/"):
+            rate_class = "general"
+
+        if rate_class is not None:
+            request = Request(scope, guarded_receive)
+            auth_path = path.startswith("/v1/auth/")
+            identity: str | None = None
+            if not auth_path:
+                try:
+                    identity = authenticate_request(request, self.settings).user_id
+                except APIError:
+                    pass
+            if identity is None:
+                client_host = request.client.host if request.client else "unknown"
+                identity = f"ip:{client_host}"
+            else:
+                identity = f"user:{identity}"
+            subject = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+            decision = await self.runtime_limits.check_request_rate(rate_class, subject)
+            if not decision.allowed:
+                response = error_response(
+                    request=request,
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    code="REQUEST_RATE_LIMITED",
+                    message="The request rate limit has been reached.",
+                    retryable=True,
+                    headers={"Retry-After": str(decision.retry_after)},
+                )
+                await response(scope, guarded_receive, send_with_request_id)
+                return
 
         try:
             await self.app(scope, guarded_receive, send_with_request_id)
@@ -546,6 +594,7 @@ def create_app(
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         # Re-validate timings contract on ASGI lifespan startup as well.
         app_instance.state.timings = load_timings(effective_timings_path)
+        app_instance.state.runtime_limits.update_timings(app_instance.state.timings)
         if app_instance.state.settings.app_env == "production":
             app_instance.state.settings.validate_production()
             if not isinstance(app_instance.state.store, PostgresStore):
@@ -596,6 +645,7 @@ def create_app(
     )
     app.state.settings = effective_settings
     app.state.timings = validated_timings
+    app.state.runtime_limits = RuntimeLimits(validated_timings)
     app.state.store = effective_store
     app.state.gateway = effective_gateway
     app.state.oidc_provider = effective_oidc_provider
@@ -609,6 +659,8 @@ def create_app(
     app.add_middleware(
         _RequestContextMiddleware,
         max_body_bytes=validated_timings.api_limits.max_json_body_bytes,
+        settings=effective_settings,
+        runtime_limits=app.state.runtime_limits,
     )
 
     @app.exception_handler(RequestValidationError)
@@ -639,6 +691,7 @@ def create_app(
             message=exc.message,
             retryable=exc.retryable,
             details=exc.details,
+            headers=exc.headers,
         )
 
     @app.exception_handler(PolicyViolationError)
@@ -989,44 +1042,58 @@ def create_app(
         gateway_messages = [
             {"role": message.role, "content": message.content} for message in history
         ] + [{"role": "user", "content": content}]
-        quota_reservation = _reserve_quota(
-            app.state.store,
-            user_id=auth.user_id,
-            model=app.state.settings.nomask_model,
-            messages=gateway_messages,
-        )
+        run_slot = await app.state.runtime_limits.acquire_run_slot(auth.user_id)
+        if run_slot is None:
+            raise APIError(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                code="RUN_CONCURRENCY_LIMITED",
+                message="The account has reached its active run limit.",
+                retryable=True,
+                headers={"Retry-After": "1"},
+            )
 
-        run = app.state.store.create_run(
-            user_id=auth.user_id, conversation_id=conversation_id, mode=effective_mode
-        )
-        assert run is not None
+        try:
+            quota_reservation = _reserve_quota(
+                app.state.store,
+                user_id=auth.user_id,
+                model=app.state.settings.nomask_model,
+                messages=gateway_messages,
+            )
 
-        user_msg = app.state.store.add_message(
-            user_id=auth.user_id,
-            conversation_id=conversation_id,
-            role="user",
-            mode=effective_mode,
-            content=content,
-            run_id=run.id,
-        )
-        assert user_msg is not None
+            run = app.state.store.create_run(
+                user_id=auth.user_id, conversation_id=conversation_id, mode=effective_mode
+            )
+            assert run is not None
 
-        running_run = app.state.store.update_run(
-            user_id=auth.user_id, run_id=run.id, status="running"
-        )
-        assert running_run is not None
-        app.state.store.append_run_event(
-            user_id=auth.user_id,
-            run_id=run.id,
-            event_type="run.started",
-            payload={"run_id": run.id, "mode": effective_mode, "status": "running"},
-        )
-        app.state.store.append_run_event(
-            user_id=auth.user_id,
-            run_id=run.id,
-            event_type="message.created",
-            payload={"message_id": user_msg.id, "role": "user"},
-        )
+            user_msg = app.state.store.add_message(
+                user_id=auth.user_id,
+                conversation_id=conversation_id,
+                role="user",
+                mode=effective_mode,
+                content=content,
+                run_id=run.id,
+            )
+            assert user_msg is not None
+
+            running_run = app.state.store.update_run(
+                user_id=auth.user_id, run_id=run.id, status="running"
+            )
+            assert running_run is not None
+            app.state.store.append_run_event(
+                user_id=auth.user_id,
+                run_id=run.id,
+                event_type="run.started",
+                payload={"run_id": run.id, "mode": effective_mode, "status": "running"},
+            )
+            app.state.store.append_run_event(
+                user_id=auth.user_id,
+                run_id=run.id,
+                event_type="message.created",
+                payload={"message_id": user_msg.id, "role": "user"},
+            )
+        except BaseException:
+            await app.state.runtime_limits.release_run_slot(auth.user_id, run_slot)
+            raise
 
         request_id = getattr(request.state, "request_id", None)
 
@@ -1048,6 +1115,7 @@ def create_app(
                     )
                 finally:
                     app.state.started_run_tasks.discard(run.id)
+                    await app.state.runtime_limits.release_run_slot(auth.user_id, run_slot)
 
             task = asyncio.create_task(run_stream_reply())
             app.state.stream_tasks.add(task)
@@ -1080,6 +1148,7 @@ def create_app(
                 provider_key=provider_key,
             )
         except GatewayError as exc:
+            await app.state.runtime_limits.release_run_slot(auth.user_id, run_slot)
             try:
                 _settle_quota(
                     app.state.store,
@@ -1104,6 +1173,11 @@ def create_app(
                 payload={"run_id": run.id, "error_code": exc.code},
             )
             raise
+        except BaseException:
+            await app.state.runtime_limits.release_run_slot(auth.user_id, run_slot)
+            raise
+
+        await app.state.runtime_limits.release_run_slot(auth.user_id, run_slot)
 
         if quota_reservation is not None:
             actual_tokens = result.usage.get("total_tokens", 0)
@@ -1311,11 +1385,21 @@ def create_app(
                 message="SSE ticket does not belong to authenticated caller.",
             )
 
+        sse_slot = await app.state.runtime_limits.acquire_sse_slot(ticket.user_id)
+        if sse_slot is None:
+            raise APIError(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                code="SSE_CONCURRENCY_LIMITED",
+                message="The account has reached its active event-stream limit.",
+                retryable=True,
+                headers={"Retry-After": "1"},
+            )
+
         sse_cfg = app.state.timings.sse
         heartbeat_interval = float(sse_cfg.heartbeat_interval_seconds)
         max_stream_seconds = float(sse_cfg.max_stream_duration_seconds)
 
-        async def event_stream() -> AsyncIterator[str]:
+        async def event_stream_body() -> AsyncIterator[str]:
             nonlocal last_event_id
             started = time.monotonic()
             last_heartbeat = started
@@ -1394,15 +1478,30 @@ def create_app(
 
                 await asyncio.sleep(_SSE_POLL_INTERVAL_SECONDS)
 
-        return StreamingResponse(
-            event_stream(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
+        async def release_sse_slot() -> None:
+            await app.state.runtime_limits.release_sse_slot(ticket.user_id, sse_slot)
+
+        async def event_stream() -> AsyncIterator[str]:
+            try:
+                async for item in event_stream_body():
+                    yield item
+            finally:
+                await release_sse_slot()
+
+        try:
+            return StreamingResponse(
+                event_stream(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+                background=BackgroundTask(release_sse_slot),
+            )
+        except BaseException:
+            await release_sse_slot()
+            raise
 
     @app.get("/v1/approvals")
     async def list_approvals(

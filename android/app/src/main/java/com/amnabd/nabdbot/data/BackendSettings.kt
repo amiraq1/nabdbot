@@ -3,6 +3,32 @@ package com.amnabd.nabdbot.data
 import android.content.Context
 import android.content.SharedPreferences
 
+/** Minimal persistence boundary so settings behavior can be tested without Android runtime stubs. */
+internal interface BackendSettingsStorage {
+    fun getString(key: String): String?
+    fun putStrings(values: Map<String, String>): Boolean
+    fun clear()
+}
+
+private class SharedPreferencesBackendSettingsStorage(context: Context) : BackendSettingsStorage {
+    private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences(
+        "nabdbot_backend",
+        Context.MODE_PRIVATE
+    )
+
+    override fun getString(key: String): String? = prefs.getString(key, null)
+
+    override fun putStrings(values: Map<String, String>): Boolean {
+        val editor = prefs.edit()
+        values.forEach { (key, value) -> editor.putString(key, value) }
+        return editor.commit()
+    }
+
+    override fun clear() {
+        prefs.edit().clear().apply()
+    }
+}
+
 /**
  * Backend endpoint configuration persisted in SharedPreferences.
  *
@@ -13,24 +39,22 @@ import android.content.SharedPreferences
  * Production session tokens must be stored in Android Keystore /
  * EncryptedSharedPreferences (ADR-001). None of these values is ever logged.
  */
-class BackendSettings(context: Context) {
-
-    private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+class BackendSettings internal constructor(private val storage: BackendSettingsStorage) {
+    constructor(context: Context) : this(SharedPreferencesBackendSettingsStorage(context))
 
     /** Persisted backend base URL (no trailing slash). Empty if unset. */
     val baseUrl: String
-        get() = prefs.getString(KEY_BASE_URL, null)?.trim()?.trimEnd('/').orEmpty()
+        get() = storage.getString(KEY_BASE_URL)?.trim()?.trimEnd('/').orEmpty()
 
     /** Persisted developer token. Empty if unset. Never logged. */
     val devToken: String
-        get() = prefs.getString(KEY_DEV_TOKEN, null).orEmpty()
+        get() = storage.getString(KEY_DEV_TOKEN).orEmpty()
 
     /** Persisted optional provider (BYOK) key. Dev-only plain storage, never logged. */
     val providerKey: String
-        get() = prefs.getString(KEY_PROVIDER_KEY, null).orEmpty()
+        get() = storage.getString(KEY_PROVIDER_KEY).orEmpty()
 
-    /** Reload settings from [prefs] (same process, fresh snapshot). */
+    /** Reload settings from storage (same process, fresh snapshot). */
     fun load(): BackendSettings = this
 
     /**
@@ -45,20 +69,19 @@ class BackendSettings(context: Context) {
     ): Boolean {
         val url = baseUrl.trim().trimEnd('/')
         if (url.isEmpty()) return false
-        return prefs.edit()
-            .putString(KEY_BASE_URL, url)
-            .putString(KEY_DEV_TOKEN, devToken)
-            .putString(KEY_PROVIDER_KEY, providerKey)
-            .commit()
+        return storage.putStrings(
+            mapOf(
+                KEY_BASE_URL to url,
+                KEY_DEV_TOKEN to devToken,
+                KEY_PROVIDER_KEY to providerKey
+            )
+        )
     }
 
     /** Clear all persisted backend configuration. */
-    fun clear() {
-        prefs.edit().clear().apply()
-    }
+    fun clear() = storage.clear()
 
     private companion object {
-        const val PREFS_NAME = "nabdbot_backend"
         const val KEY_BASE_URL = "base_url"
         const val KEY_DEV_TOKEN = "dev_token"
         const val KEY_PROVIDER_KEY = "provider_key"
