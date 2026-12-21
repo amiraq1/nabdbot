@@ -177,6 +177,17 @@ def test_runtime_role_membership_sql_only_grants_each_service_its_one_role() -> 
     assert "ALLOWED_RUNTIME_ROLES" in checker
 
 
+def test_migration_runner_tracks_applied_files_and_repeats_role_provisioning() -> None:
+    script = (ROOT / "infra" / "scripts" / "apply_migrations.sh").read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS public.nabdbot_schema_migrations" in script
+    assert "WHERE migration_name = :'migration_name'" in script
+    assert "INSERT INTO public.nabdbot_schema_migrations" in script
+    assert "Skipping already-applied migration" in script
+    assert "sed -e '/^BEGIN;$/d' -e '/^COMMIT;$/d'" in script
+    assert 'if [ "$migration_name" = "0001_roles.sql" ]; then' in script
+    assert '--file="$PROVISION_SQL"' in script
+
+
 def test_direct_egress_is_an_explicit_release_no_go_not_a_proxy_claim() -> None:
     # Open Release No-Go / PR #9 follow-up: backend OIDC/model gateway (trust_env=False)
     # and worker SafeEgressClient (socket.create_connection) still use direct HTTPS egress.

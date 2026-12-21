@@ -21,11 +21,43 @@ if [ ! -f "$PROVISION_SQL" ]; then
   exit 2
 fi
 
+"$PSQL" "$MIGRATION_DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 --command='
+CREATE TABLE IF NOT EXISTS public.nabdbot_schema_migrations (
+  migration_name text PRIMARY KEY,
+  applied_at timestamptz NOT NULL DEFAULT now()
+);'
+
+migration_sql_tmp=$(mktemp /tmp/nabdbot-migration.XXXXXX)
+trap 'rm -f "$migration_sql_tmp"' EXIT
+
 found_roles_migration=0
 for sql_file in "$MIGRATIONS_DIR"/*.sql; do
   [ -f "$sql_file" ] || continue
-  "$PSQL" "$MIGRATION_DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 --file="$sql_file"
-  if [ "${sql_file##*/}" = "0001_roles.sql" ]; then
+  migration_name=${sql_file##*/}
+  migration_applied=$(
+    "$PSQL" "$MIGRATION_DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 \
+      --set="migration_name=$migration_name" --tuples-only --no-align --quiet \
+      --command="SELECT EXISTS (SELECT 1 FROM public.nabdbot_schema_migrations WHERE migration_name = :'migration_name');"
+  )
+
+  if [ "$migration_applied" = "t" ]; then
+    echo "Skipping already-applied migration: $migration_name"
+  else
+    {
+      printf 'BEGIN;\n'
+      # The repository migrations already have top-level BEGIN/COMMIT statements.
+      # Fold each file and its ledger insert into one transaction to avoid a replay gap.
+      sed -e '/^BEGIN;$/d' -e '/^COMMIT;$/d' "$sql_file"
+      printf 'RESET ROLE;\n'
+      printf '%s\n' "INSERT INTO public.nabdbot_schema_migrations (migration_name) VALUES (:'migration_name');"
+      printf 'COMMIT;\n'
+    } > "$migration_sql_tmp"
+    "$PSQL" "$MIGRATION_DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 \
+      --set="migration_name=$migration_name" --file="$migration_sql_tmp"
+  fi
+
+  if [ "$migration_name" = "0001_roles.sql" ]; then
+    # Reapply credential/grant provisioning even when the schema migration is skipped.
     "$PSQL" "$MIGRATION_DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 \
       --file="$PROVISION_SQL"
     found_roles_migration=1
