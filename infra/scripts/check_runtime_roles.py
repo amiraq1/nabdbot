@@ -22,9 +22,12 @@ CONTRACTS = (
         "nabdbot_worker",
     ),
 )
+ALLOWED_RUNTIME_ROLES = frozenset(contract[2] for contract in CONTRACTS)
 
 
 def verify_connection(env_name: str, login: str, role: str) -> None:
+    if role not in ALLOWED_RUNTIME_ROLES:
+        raise ValueError(f"Unsupported runtime role: {role!r}")
     dsn = os.environ[env_name]
     parsed = urlparse(dsn)
     if parsed.username != login:
@@ -62,7 +65,8 @@ def verify_connection(env_name: str, login: str, role: str) -> None:
             )
         if row[6] is not True:
             raise AssertionError(f"{env_name} did not negotiate PostgreSQL TLS")
-        conn.execute(f"SET LOCAL ROLE {role}")
+        # set_config is transaction-local here, equivalent to SET LOCAL ROLE.
+        conn.execute("SELECT set_config('role', %s, true)", (role,))
         active_role = conn.execute("SELECT current_user").fetchone()[0]
         if active_role != role:
             raise AssertionError(f"{env_name} failed to SET ROLE {role}")

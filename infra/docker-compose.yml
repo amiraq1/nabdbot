@@ -21,6 +21,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - postgres_certs:/var/lib/postgresql/certs
       - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./secrets/server.crt:/run/postgres-tls/server.crt:ro
       - ./secrets/server.key:/run/postgres-tls/server.key:ro
       - ./secrets/ca.crt:/run/postgres-ca/ca.crt:ro
@@ -200,4 +201,3 @@ volumes:
   postgres_certs:
   caddy_data:
   caddy_config:
-      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro

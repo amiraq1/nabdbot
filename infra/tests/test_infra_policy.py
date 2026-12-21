@@ -126,10 +126,13 @@ def test_dockerfile_specific_ignores_protect_root_build_contexts() -> None:
 
 
 def test_postgres_is_digest_pinned_tls_enabled_and_migrations_are_ops_only() -> None:
-    services = _compose()["services"]
+    compose = _compose()
+    services = compose["services"]
     postgres = services["postgres"]
     assert "postgres:16-alpine@sha256:" in postgres["image"]
     assert "config_file=/etc/postgresql/postgresql.conf" in " ".join(postgres["entrypoint"])
+    assert "./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro" in postgres["volumes"]
+    assert compose["volumes"]["caddy_config"] is None
     postgres_config = (ROOT / "infra" / "postgres" / "postgresql.conf").read_text(encoding="utf-8")
     assert "ssl = on" in postgres_config
     assert "ssl_min_protocol_version = 'TLSv1.2'" in postgres_config
@@ -161,6 +164,9 @@ def test_runtime_role_membership_sql_only_grants_each_service_its_one_role() -> 
     for role in ("nabdbot_app", "nabdbot_admin", "nabdbot_worker", "nabdbot_audit", "nabdbot_owner"):
         assert f"pg_has_role(session_user, '{role}', 'member')" in checker
     assert "memberships != {role}" in checker
+    assert 'conn.execute("SELECT set_config(\'role\', %s, true)", (role,))' in checker
+    assert 'conn.execute(f"SET LOCAL ROLE' not in checker
+    assert "ALLOWED_RUNTIME_ROLES" in checker
 
 
 def test_direct_egress_is_an_explicit_release_no_go_not_a_proxy_claim() -> None:
