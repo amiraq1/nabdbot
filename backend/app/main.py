@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import logging
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import time
@@ -32,6 +33,8 @@ from app.core.oidc import (
 )
 from app.core.timings import TimingsConfig, load_timings
 from app.core.tokens import issue_access_token
+from app.core.security_floor import InMemorySecurityFloorStore, load_signer
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from app.modules.gateway import (
     GatewayError,
     GatewayResult,
@@ -213,6 +216,18 @@ def _sanitize_provider_secret(message: str, provider_key: str | None) -> str:
 def _estimate_tokens(messages: list[dict[str, str]]) -> int:
     input_tokens = sum((len(item.get("content", "")) + 3) // 4 for item in messages)
     return max(1, input_tokens + 512)
+
+
+def _security_floor_ttl_seconds(settings: Settings, timings: TimingsConfig) -> int:
+    return (
+        settings.security_floor_manifest_ttl_seconds
+        if settings.security_floor_manifest_ttl_seconds is not None
+        else timings.security_floor.manifest_ttl_seconds
+    )
+
+
+def _security_floor_expiry(ttl_seconds: int) -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=ttl_seconds)
 
 
 def _reserve_quota(
@@ -452,11 +467,13 @@ class _RequestContextMiddleware:
         max_body_bytes: int,
         settings: Settings,
         runtime_limits: RuntimeLimits,
+        security_floor_store: Any,
     ) -> None:
         self.app = app
         self.max_body_bytes = max_body_bytes
         self.settings = settings
         self.runtime_limits = runtime_limits
+        self.security_floor_store = security_floor_store
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -507,6 +524,37 @@ class _RequestContextMiddleware:
             await send(message)
 
         path = scope.get("path", "")
+        method = scope.get("method", "GET").upper()
+        is_internal = path.startswith(("/internal/", "/worker/", "/v1/internal/", "/v1/worker/"))
+        exempt = (
+            method == "GET" and path in {"/health", "/healthz", "/readyz", "/v1/security-floor"}
+        ) or (method == "POST" and path == "/v1/auth/logout")
+        if (path.startswith("/v1/") and not exempt and not is_internal
+                and self.settings.app_env == "production"):
+            version_headers = [value.decode("latin-1").strip() for key, value in headers_raw
+                               if key.lower() == b"x-app-version-code"]
+            raw_version = version_headers[0] if version_headers else None
+            version_code: int | None = None
+            malformed_version = len(version_headers) > 1
+            if raw_version is not None:
+                malformed_version = malformed_version or (
+                    not raw_version.isascii() or not raw_version.isdecimal()
+                    or len(raw_version) > 10
+                )
+                if not malformed_version:
+                    version_code = int(raw_version)
+                    malformed_version = not 1 <= version_code <= 2_147_483_647
+            if malformed_version:
+                response = JSONResponse(status_code=400, content={"error": {"code": "APP_VERSION_INVALID", "message": "X-App-Version-Code must be a positive integer."}})
+                await response(scope, receive, send)
+                return
+            minimum = self.settings.security_floor_min_version_code or 1
+            if isinstance(self.security_floor_store, PostgresStore):
+                minimum = self.security_floor_store.get_security_floor_state()["min_version_code"]
+            if version_code is None or version_code < minimum:
+                response = JSONResponse(status_code=426, content={"error": {"code": "APP_VERSION_UPGRADE_REQUIRED", "message": "A newer app version is required."}, "min_version_code": minimum})
+                await response(scope, receive, send)
+                return
         rate_class: RateClass | None = None
         if path.startswith("/v1/auth/") or path.endswith(
             ("/sse-ticket", "/stream-ticket", "/events")
@@ -602,17 +650,79 @@ def create_app(
         # Re-validate timings contract on ASGI lifespan startup as well.
         app_instance.state.timings = load_timings(effective_timings_path)
         app_instance.state.runtime_limits.update_timings(app_instance.state.timings)
+        app_instance.state.security_floor_ttl_seconds = _security_floor_ttl_seconds(
+            app_instance.state.settings, app_instance.state.timings
+        )
+        admin_store: PostgresStore | None = None
         if app_instance.state.settings.app_env == "production":
             app_instance.state.settings.validate_production()
+            app_instance.state.security_floor_signer = load_signer(
+                app_instance.state.settings.security_floor_private_key,
+                app_instance.state.settings.security_floor_key_id,
+                app_instance.state.settings.security_floor_min_version_code,
+                production=True,
+            )
             if not isinstance(app_instance.state.store, PostgresStore):
                 raise PostgresConfigurationError(
                     "Production mode requires PostgresStore; in-memory fallback is forbidden"
                 )
             app_instance.state.store.enforce_production_tls()
             app_instance.state.store.verify_runtime_role()
+            admin_store = PostgresStore.admin_from_settings(app_instance.state.settings)
+            admin_store.enforce_production_tls()
+            valid_until_dt = _security_floor_expiry(app_instance.state.security_floor_ttl_seconds)
+            envelope = admin_store.publish_security_floor(
+                signer=app_instance.state.security_floor_signer,
+                key_id=app_instance.state.settings.security_floor_key_id,
+                min_version_code=app_instance.state.settings.security_floor_min_version_code,
+                valid_until=valid_until_dt,
+            )
+            app_instance.state.security_floor_envelope = envelope
+            app_instance.state.store.get_security_floor_state()
+        else:
+            envelope = app_instance.state.security_floor_memory_store.publish(
+                signer=app_instance.state.security_floor_signer,
+                key_id=app_instance.state.security_floor_key_id,
+                min_version_code=app_instance.state.security_floor_min_version_code,
+                valid_until=_security_floor_expiry(app_instance.state.security_floor_ttl_seconds),
+            )
+            app_instance.state.security_floor_envelope = envelope
+
+        async def renew_security_floor() -> None:
+            interval_seconds = app_instance.state.timings.security_floor.check_interval_hours * 3600
+            while True:
+                await asyncio.sleep(interval_seconds)
+                try:
+                    valid_until = _security_floor_expiry(
+                        app_instance.state.security_floor_ttl_seconds
+                    )
+                    if admin_store is None:
+                        envelope = app_instance.state.security_floor_memory_store.publish(
+                            signer=app_instance.state.security_floor_signer,
+                            key_id=app_instance.state.security_floor_key_id,
+                            min_version_code=app_instance.state.security_floor_min_version_code,
+                            valid_until=valid_until,
+                        )
+                    else:
+                        envelope = await asyncio.to_thread(
+                            admin_store.publish_security_floor,
+                            signer=app_instance.state.security_floor_signer,
+                            key_id=app_instance.state.settings.security_floor_key_id,
+                            min_version_code=app_instance.state.settings.security_floor_min_version_code,
+                            valid_until=valid_until,
+                        )
+                    app_instance.state.security_floor_envelope = envelope
+                except Exception:
+                    logging.getLogger(__name__).error(
+                        "Security Floor renewal failed; the last committed floor remains active"
+                    )
+
+        renewal_task = asyncio.create_task(renew_security_floor(), name="security-floor-renewal")
         try:
             yield
         finally:
+            renewal_task.cancel()
+            await asyncio.gather(renewal_task, return_exceptions=True)
             pending = list(app_instance.state.stream_tasks)
             pending_runs = [
                 (
@@ -662,12 +772,36 @@ def create_app(
     app.state.run_task_users = {}
     app.state.started_run_tasks = set()
     app.state.run_quota_reservations = {}
+    app.state.security_floor_signer = (
+        None if effective_settings.app_env == "production" else Ed25519PrivateKey.generate()
+    )
+    app.state.security_floor_key_id = effective_settings.security_floor_key_id or "development-memory"
+    app.state.security_floor_min_version_code = effective_settings.security_floor_min_version_code or 1
+    app.state.security_floor_ttl_seconds = _security_floor_ttl_seconds(
+        effective_settings, validated_timings
+    )
+    app.state.security_floor_memory_store = (
+        InMemorySecurityFloorStore()
+        if app.state.security_floor_signer is not None
+        else None
+    )
+    app.state.security_floor_envelope = (
+        app.state.security_floor_memory_store.publish(
+            signer=app.state.security_floor_signer,
+            key_id=app.state.security_floor_key_id,
+            min_version_code=app.state.security_floor_min_version_code,
+            valid_until=_security_floor_expiry(app.state.security_floor_ttl_seconds),
+        )
+        if app.state.security_floor_memory_store is not None
+        else None
+    )
 
     app.add_middleware(
         _RequestContextMiddleware,
         max_body_bytes=validated_timings.api_limits.max_json_body_bytes,
         settings=effective_settings,
         runtime_limits=app.state.runtime_limits,
+        security_floor_store=effective_store,
     )
 
     @app.exception_handler(RequestValidationError)
@@ -926,6 +1060,15 @@ def create_app(
                 )
             ),
         }
+
+    @app.get("/v1/security-floor")
+    async def security_floor() -> dict[str, Any]:
+        if isinstance(app.state.store, PostgresStore):
+            state = app.state.store.get_security_floor_state()
+            return {key: state[key] for key in (
+                "seq", "min_version_code", "valid_until", "key_id", "payload", "signature"
+            )}
+        return app.state.security_floor_memory_store.get_security_floor_state()
 
     @app.post("/v1/conversations", status_code=status.HTTP_201_CREATED)
     async def create_conversation(

@@ -15,6 +15,10 @@ android {
         targetSdk = 35
         versionCode = 5
         versionName = "0.3.0"
+        val floorKeys = providers.gradleProperty("floorKeys").orNull ?: "{}"
+        val revokedKeys = providers.gradleProperty("revokedFloorKeys").orNull ?: ""
+        buildConfigField("String", "SECURITY_FLOOR_KEYS", "\"${floorKeys.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+        buildConfigField("String", "SECURITY_FLOOR_REVOKED_KEYS", "\"${revokedKeys.replace("\"", "\\\"")}\"")
 
         vectorDrawables {
             useSupportLibrary = true
@@ -53,6 +57,7 @@ android {
 }
 
 dependencies {
+    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")

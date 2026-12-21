@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -33,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import com.amnabd.nabdbot.data.BackendSettings
 import com.amnabd.nabdbot.data.NabdbotApi
@@ -42,6 +44,8 @@ import com.amnabd.nabdbot.data.OidcCallbackFailure
 import com.amnabd.nabdbot.data.Pkce
 import com.amnabd.nabdbot.data.PendingOidcFlow
 import com.amnabd.nabdbot.data.SecureSessionStore
+import com.amnabd.nabdbot.data.SecurityFloorStore
+import com.amnabd.nabdbot.data.ApiSecurityPolicy
 import com.amnabd.nabdbot.data.UserSession
 import com.amnabd.nabdbot.data.validateAndClearOidcCallback
 import com.amnabd.nabdbot.ui.screens.ApprovalScreen
@@ -70,11 +74,13 @@ enum class NabdbotDestination(
 class MainActivity : ComponentActivity() {
     private lateinit var secureSessionStore: SecureSessionStore
     private lateinit var backendSettings: BackendSettings
+    private lateinit var securityFloorStore: SecurityFloorStore
     private val sessionState = mutableStateOf<UserSession?>(null)
     private val signInLoading = mutableStateOf(false)
     private val signInError = mutableStateOf<String?>(null)
     private val backendUrlState = mutableStateOf("")
     private val developerSettingsVersion = mutableIntStateOf(0)
+    private val securityStateVersion = mutableIntStateOf(0)
     private var oidcStartJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -83,6 +89,11 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         secureSessionStore = SecureSessionStore(this)
         backendSettings = BackendSettings(this)
+        securityFloorStore = SecurityFloorStore(this)
+        securityFloorStore.load()?.let { ApiSecurityPolicy.apply(it) } ?: ApiSecurityPolicy.reset()
+        securityFloorStore.restoreHardUpgradeGate()
+        ApiSecurityPolicy.stateListener = { runOnUiThread { securityStateVersion.intValue++ } }
+        ApiSecurityPolicy.onHardUpgradeMinimum = securityFloorStore::recordHardUpgradeMinimum
         sessionState.value = secureSessionStore.readSession()
         backendUrlState.value = backendSettings.baseUrl
         NabdbotApi.configureSessionStore(
@@ -101,6 +112,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             // Observe changes from Settings and the activity-owned encrypted session store.
             developerSettingsVersion.intValue
+            securityStateVersion.intValue
             NabdbotApp(
                 session = sessionState.value,
                 developerToken = backendSettings.devToken,
@@ -111,10 +123,27 @@ class MainActivity : ComponentActivity() {
                 onGoogleSignIn = ::startOidcSignIn,
                 onCancelSignIn = ::cancelOidcSignIn,
                 onLogout = ::logout,
-                onDeveloperSettingsChanged = { developerSettingsVersion.intValue++ }
+                onDeveloperSettingsChanged = { developerSettingsVersion.intValue++ },
+                hardUpgradeRequired = ApiSecurityPolicy.hardUpgradeRequired,
+                securityWarning = !ApiSecurityPolicy.initialized || ApiSecurityPolicy.floorAge == com.amnabd.nabdbot.data.FloorAge.EXPIRED,
+                onUpdate = ::openUpdatePage
             )
         }
         handleAuthIntent(intent)
+        lifecycleScope.launch {
+            while (true) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    securityFloorStore.refresh(backendSettings.baseUrl)
+                }
+                kotlinx.coroutines.delay(6L * 60L * 60L * 1000L)
+            }
+        }
+        lifecycleScope.launch {
+            while (true) {
+                ApiSecurityPolicy.refreshAge(securityFloorStore.load())
+                kotlinx.coroutines.delay(1_000L)
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -276,10 +305,17 @@ class MainActivity : ComponentActivity() {
         sessionState.value = null
         signInLoading.value = false
         signInError.value = null
-        if (session != null && baseUrl.isNotBlank() && session.refreshToken.isNotBlank()) {
+        if (!ApiSecurityPolicy.hardUpgradeRequired && session != null && baseUrl.isNotBlank() && session.refreshToken.isNotBlank()) {
             lifecycleScope.launch {
                 NabdbotApi.logout(baseUrl, session.refreshToken)
             }
+        }
+    }
+
+    private fun openUpdatePage() {
+        val listing = Uri.parse("https://play.google.com/store/apps/details?id=$packageName")
+        try { startActivity(Intent(Intent.ACTION_VIEW, listing)) } catch (_: Exception) {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/search?q=nabdbot&c=apps")))
         }
     }
 }
@@ -295,7 +331,10 @@ fun NabdbotApp(
     onGoogleSignIn: () -> Unit,
     onCancelSignIn: () -> Unit,
     onLogout: () -> Unit,
-    onDeveloperSettingsChanged: () -> Unit
+    onDeveloperSettingsChanged: () -> Unit,
+    hardUpgradeRequired: Boolean = false,
+    securityWarning: Boolean = false,
+    onUpdate: () -> Unit = {}
 ) {
     var isDarkTheme by rememberSaveable { mutableStateOf(false) }
     var isRtl by rememberSaveable { mutableStateOf(true) }
@@ -320,8 +359,23 @@ fun NabdbotApp(
         darkTheme = isDarkTheme,
         layoutDirection = if (isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
     ) {
+        if (hardUpgradeRequired) {
+            androidx.compose.foundation.layout.Column(
+                modifier = Modifier.fillMaxSize().padding(24.dp),
+                verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+                horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally
+            ) {
+                Text("يلزم تحديث التطبيق", style = MaterialTheme.typography.headlineMedium)
+                Text("هذا الإصدار لم يعد مدعوماً. حدّث التطبيق للمتابعة.")
+                androidx.compose.material3.Button(onClick = onUpdate) { Text("تحديث التطبيق") }
+                androidx.compose.material3.TextButton(onClick = onLogout) { Text("تسجيل الخروج ومسح الجلسة محلياً") }
+            }
+            return@NabdbotTheme
+        }
         if (!isAuthenticated) {
-            OnboardingScreen(
+            androidx.compose.foundation.layout.Column(modifier = Modifier.fillMaxSize()) {
+                SecurityWarningBanner(securityWarning)
+                OnboardingScreen(
                 isRtl = isRtl,
                 initialBackendUrl = backendUrl,
                 isSigningIn = isSigningIn,
@@ -329,8 +383,9 @@ fun NabdbotApp(
                 onSaveBackendUrl = onSaveBackendUrl,
                 onGoogleSignIn = onGoogleSignIn,
                 onCancelSignIn = onCancelSignIn,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.weight(1f)
             )
+            }
         } else {
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
@@ -366,7 +421,9 @@ fun NabdbotApp(
                     }
                 }
             ) { innerPadding ->
-                val screenModifier = Modifier.fillMaxSize().padding(innerPadding)
+                androidx.compose.foundation.layout.Column(Modifier.fillMaxSize().padding(innerPadding)) {
+                SecurityWarningBanner(securityWarning)
+                val screenModifier = Modifier.fillMaxSize().weight(1f)
                 when (visibleDestination) {
                     NabdbotDestination.ONBOARDING -> OnboardingScreen(
                         isRtl = isRtl,
@@ -402,7 +459,15 @@ fun NabdbotApp(
                         modifier = screenModifier
                     )
                 }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun SecurityWarningBanner(show: Boolean) {
+    if (show) androidx.compose.material3.Surface(color = MaterialTheme.colorScheme.tertiaryContainer) {
+        Text("بيان الأمان غير متاح أو انتهت مهلة التحقق؛ القراءة متاحة والتنفيذ متوقف.", modifier = Modifier.fillMaxWidth().padding(12.dp), color = MaterialTheme.colorScheme.onTertiaryContainer)
     }
 }

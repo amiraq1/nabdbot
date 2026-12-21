@@ -19,7 +19,7 @@
 
 - **Worker:** تنفيذ التشغيلات طويلة الأمد خارج عملية API عبر `worker/` و`outbox`، مع استرداد المهام بعد إعادة التشغيل.
 - **بروكسي Egress فعلي:** تمرير طلبات الويب الخارجية عبر خدمة بروكسي تفرض تثبيت DNS/المقبس وحدود الشبكة. وجود سياسة التحقق وحده لا يفرض مسار الشبكة.
-- **واجهات المنتج الأخرى:** تنفيذ API كامل للموافقات، و`Security Floor`، وحذف الحساب والتدقيق التشغيلي لم يكتمل ضمن أساس الخادم هذا؛ وجود جداول/هجرات لهذه الميزات لا يعني أن واجهاتها أو تدفقاتها قد تم توصيلها.
+- **واجهات المنتج الأخرى:** تنفيذ API كامل للموافقات، وحذف الحساب والتدقيق التشغيلي لم يكتمل ضمن أساس الخادم هذا؛ وجود جداول/هجرات لهذه الميزات لا يعني أن واجهاتها أو تدفقاتها قد تم توصيلها.
 
 ## 3. الاختبارات والتحقق
 
@@ -46,6 +46,8 @@
   Draft202012Validator.check_schema(schema)
   Draft202012Validator(schema).validate(timings)
   assert timings["model_gateway"]["allow_paid_fallback"] is False
+  assert timings["security_floor"]["manifest_ttl_seconds"] == 86400
+  assert 1 <= timings["security_floor"]["manifest_ttl_seconds"] <= 86400
   print("timings schema and invariant checks passed")
   PY
   ```
@@ -56,3 +58,7 @@
 - لا يُقبل `user_id` من جسم الطلب أو معاملاته؛ تُستمد هوية المستخدم من JWT، ويُضبط سياق RLS داخل المعاملة نفسها.
 - لا تُطبع رموز الوصول/التحديث أو تذاكر `X-SSE-Ticket` أو بيانات الاعتماد في السجلات أو الأخطاء.
 - لا يُسمح بانتقال صامت إلى مزود مدفوع، ولا يُستبدل PostgreSQL بـ SQLite في اختبارات RLS.
+
+### Security floor and client versions
+
+Production requires `NABDBOT_SECURITY_FLOOR_PRIVATE_KEY` (32-byte Ed25519 seed encoded as unpadded base64url), `NABDBOT_SECURITY_FLOOR_KEY_ID` (never a test key ID), positive `NABDBOT_SECURITY_FLOOR_MIN_VERSION_CODE`, and a separate `NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL`. Keep the private key in a secret manager and never log it. The manifest TTL defaults to `86400` seconds in `config/timings.json`; `NABDBOT_SECURITY_FLOOR_TTL_SECONDS` overrides it and is bounded inclusively to `1..86400` seconds. Startup validates TLS on both DB URLs, verifies the API login can assume only `nabdbot_app`, and uses the separate non-privileged admin login to assume `nabdbot_admin` and atomically publish the signed singleton. Startup and each periodic renewal publish a new `valid_until` and increment `seq` exactly once; the exact `(seq, min_version_code, key_id, valid_until)` tuple, canonical payload bytes, and signature are stored together, so a sequence never changes its payload. Renewals follow the configured six-hour check interval. Startup fails closed if publication or the API-role read fails. `GET /v1/security-floor` remains reachable to old clients and returns the exact persisted signed envelope. Production `/v1/*` endpoints require the positive ASCII decimal `X-App-Version-Code` header except `GET /health`, `/healthz`, `/readyz`, `GET /v1/security-floor`, and `POST /v1/auth/logout`; internal and worker routes are also exempt. Malformed values return 400 and missing/older versions return 426. Migration `0013_security_floor_state.sql` stores durable state; API role has SELECT only and admin role has write access. Never configure the app-role URL with owner, superuser, or admin credentials.

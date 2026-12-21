@@ -324,7 +324,7 @@
     "security_floor": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["check_interval_hours", "offline_grace_hours"],
+      "required": ["check_interval_hours", "offline_grace_hours", "manifest_ttl_seconds"],
       "properties": {
         "check_interval_hours": {
           "type": "integer",
@@ -335,6 +335,11 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 24
+        },
+        "manifest_ttl_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
         }
       }
     },
