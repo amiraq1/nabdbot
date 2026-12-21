@@ -68,7 +68,16 @@ from pathlib import Path
 from backend.app.egress.policy import load_egress_policy
 
 path = Path("/srv/nabdbot/config/timings.json")
-metadata = path.stat()
+try:
+    metadata = path.stat()
+except PermissionError as exc:
+    directory = path.parent.stat()
+    directory_mode = stat.S_IMODE(directory.st_mode)
+    raise SystemExit(
+        "worker policy path is inaccessible: "
+        f"euid={os.geteuid()} config_dir_uid={directory.st_uid} "
+        f"config_dir_mode={directory_mode:04o}"
+    ) from exc
 mode = stat.S_IMODE(metadata.st_mode)
 if os.geteuid() != 10001 or metadata.st_uid != 10001:
     raise SystemExit(f"worker policy owner mismatch: euid={os.geteuid()} uid={metadata.st_uid}")
