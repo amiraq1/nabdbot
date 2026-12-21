@@ -68,6 +68,21 @@ from pathlib import Path
 from backend.app.egress.policy import load_egress_policy
 
 path = Path("/srv/nabdbot/config/timings.json")
+if os.geteuid() != 10001:
+    raise SystemExit(f"worker policy probe must run as UID 10001; got {os.geteuid()}")
+for directory in (Path("/srv"), Path("/srv/nabdbot"), path.parent):
+    directory_metadata = directory.stat()
+    directory_mode = stat.S_IMODE(directory_metadata.st_mode)
+    searchable = os.access(directory, os.X_OK, effective_ids=True)
+    print(
+        f"OBSERVED worker_policy_directory={directory} "
+        f"uid={directory_metadata.st_uid} mode={directory_mode:04o} "
+        f"searchable={str(searchable).lower()}"
+    )
+    if not searchable:
+        raise SystemExit(f"worker UID 10001 cannot traverse {directory}")
+    if directory == path.parent and directory_mode != 0o555:
+        raise SystemExit(f"worker policy directory must be read-only mode=0{directory_mode:o}")
 try:
     metadata = path.stat()
 except PermissionError as exc:

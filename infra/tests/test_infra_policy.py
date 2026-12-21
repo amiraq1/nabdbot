@@ -157,8 +157,13 @@ def test_runtime_images_are_hardened_for_read_only_non_root_execution() -> None:
     worker_ignore = (
         ROOT / "infra" / "docker" / "Dockerfile.worker.dockerignore"
     ).read_text(encoding="utf-8")
+    worker_smoke = (ROOT / "infra" / "scripts" / "ci_smoke_test.sh").read_text(
+        encoding="utf-8"
+    )
     assert "COPY --chown=10001:10001 --chmod=0444 config/timings.json /srv/nabdbot/config/timings.json" in worker_dockerfile
     assert "RUN chmod 0555 /srv/nabdbot/config" in worker_dockerfile
+    assert "os.access(directory, os.X_OK, effective_ids=True)" in worker_smoke
+    assert "OBSERVED worker_policy_directory=" in worker_smoke
     assert "!config/" in worker_ignore
     assert "!config/timings.json" in worker_ignore
     services = _compose()["services"]
