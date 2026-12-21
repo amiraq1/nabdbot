@@ -173,3 +173,16 @@ def test_security_floor_manifest_ttl_env_override_is_bounded_and_fail_closed() -
 def test_security_floor_manifest_ttl_direct_config_fails_closed(value: object) -> None:
     with pytest.raises(ValueError, match="TTL"):
         Settings(security_floor_manifest_ttl_seconds=value)  # type: ignore[arg-type]
+
+
+def test_trusted_proxy_cidrs_default_empty_and_parse_from_environment() -> None:
+    assert Settings.from_env({}).trusted_proxy_cidrs == ()
+    settings = Settings.from_env(
+        {"NABDBOT_TRUSTED_PROXY_CIDRS": "10.0.0.7/24, 2001:db8::1/64,10.0.0.0/24"}
+    )
+    assert settings.trusted_proxy_cidrs == ("10.0.0.0/24", "2001:db8::/64")
+
+
+def test_trusted_proxy_cidrs_reject_invalid_networks() -> None:
+    with pytest.raises(ValueError, match="TRUSTED_PROXY_CIDRS"):
+        Settings.from_env({"NABDBOT_TRUSTED_PROXY_CIDRS": "10.0.0.0/24,not-an-ip"})
