@@ -226,6 +226,7 @@ def test_operational_scripts_are_present_and_smoke_runner_runs_migrations_twice(
     assert "check_runtime_roles.py" in smoke
     assert "backend python -" in smoke
     assert "NABDBOT_DATABASE_URL NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL" in smoke
-    assert "worker python - NABDBOT_WORKER_DATABASE_URL" in smoke
+    assert "--entrypoint python worker - NABDBOT_WORKER_DATABASE_URL" in smoke
+    assert 'logs --no-color --tail=120 postgres migrate backend worker proxy' in smoke
     assert "https://localhost:8443/healthz" in smoke
     assert "infra-smoke-not-found" in smoke

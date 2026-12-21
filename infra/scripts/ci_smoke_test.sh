@@ -11,11 +11,19 @@ COMPOSE=(docker compose --project-name nabdbot-ci --profile ops --env-file infra
 generated_local_secrets=0
 
 cleanup() {
+  local status=$?
+  trap - EXIT
+  if [[ "$status" -ne 0 ]]; then
+    echo "Compose smoke failed with status $status; collecting diagnostics" >&2
+    "${COMPOSE[@]}" ps --all >&2 || true
+    "${COMPOSE[@]}" logs --no-color --tail=120 postgres migrate backend worker proxy >&2 || true
+  fi
   "${COMPOSE[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
   if [[ "$generated_local_secrets" -eq 1 ]]; then
     rm -f infra/.env
     rm -rf infra/secrets
   fi
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -25,7 +33,7 @@ generated_local_secrets=1
 "${COMPOSE[@]}" up -d postgres
 "${COMPOSE[@]}" run --rm migrate
 "${COMPOSE[@]}" run --rm migrate
-"${COMPOSE[@]}" up -d backend worker proxy
+"${COMPOSE[@]}" up -d backend proxy
 
 for attempt in $(seq 1 60); do
   if "${COMPOSE[@]}" ps --status running --services | grep -qx backend \
@@ -44,8 +52,18 @@ done
 "${COMPOSE[@]}" exec -T backend python - \
   NABDBOT_DATABASE_URL NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL \
   < infra/scripts/check_runtime_roles.py
-"${COMPOSE[@]}" exec -T worker python - NABDBOT_WORKER_DATABASE_URL \
+"${COMPOSE[@]}" run --rm --no-deps --entrypoint python worker - NABDBOT_WORKER_DATABASE_URL \
   < infra/scripts/check_runtime_roles.py
+"${COMPOSE[@]}" up -d worker
+for attempt in $(seq 1 5); do
+  if ! "${COMPOSE[@]}" ps --status running --services | grep -qx worker; then
+    if [ "$attempt" -eq 5 ]; then
+      echo "Compose worker service did not remain running after startup" >&2
+      exit 1
+    fi
+  fi
+  sleep 1
+done
 
 health_status="$(curl --insecure --silent --show-error --output /dev/null --write-out '%{http_code}' https://localhost:8443/healthz)"
 [ "$health_status" = 200 ] || { echo "Expected HTTPS /healthz=200, got $health_status" >&2; exit 1; }
