@@ -41,6 +41,7 @@ from app.modules.gateway import (
 )
 from app.modules.policy import DEFAULT_POLICY_ENGINE, PolicyEngine, PolicyViolationError
 from app.modules.store import (
+    DeletedOIDCIdentityError,
     InMemoryStore,
     OIDCChallengeError,
     PostgresConfigurationError,
@@ -142,6 +143,12 @@ class ApprovalDecisionRequest(BaseModel):
 
     decision: str = Field(pattern=r"^(approve|reject)$")
     action_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class AccountDeletionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirmation: str = Field(min_length=1, max_length=64)
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -830,6 +837,12 @@ def create_app(
                 message="The account has reached its active session limit.",
                 retryable=False,
             ) from exc
+        except DeletedOIDCIdentityError as exc:
+            raise APIError(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                code="ACCOUNT_DELETED",
+                message="This account has been deleted and cannot sign in with this identity.",
+            ) from exc
         access_ttl = app.state.timings.auth_and_sessions.access_token_ttl_seconds
         access_token = issue_access_token(
             settings,
@@ -1505,11 +1518,12 @@ def create_app(
 
     @app.get("/v1/approvals")
     async def list_approvals(
-        status_filter: str = Query(default="pending", alias="status"),
+        status_filter: str = Query(default="pending", alias="status", pattern="^(pending|recent)$"),
+        limit: int = Query(default=50, ge=1, le=100),
         auth: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
         items = app.state.store.list_approvals(
-            user_id=auth.user_id, status=status_filter
+            user_id=auth.user_id, status=status_filter, limit=limit
         )
         return {"items": items}
 
@@ -1548,7 +1562,9 @@ def create_app(
                 "already_consumed": "APPROVAL_ALREADY_CONSUMED",
             }.get(outcome, "APPROVAL_DECISION_REJECTED")
             raise APIError(
-                status_code=status.HTTP_409_CONFLICT,
+                status_code=(
+                    status.HTTP_410_GONE if outcome == "expired" else status.HTTP_409_CONFLICT
+                ),
                 code=code,
                 message="Approval decision could not be applied.",
             )
@@ -1559,6 +1575,62 @@ def create_app(
             "outcome": outcome,
             "queued": result["outbox_id"] is not None,
         }
+
+    @app.get("/v1/memories")
+    async def list_memories(
+        limit: int = Query(default=100, ge=1, le=100),
+        auth: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        items = app.state.store.list_memories(user_id=auth.user_id, limit=limit)
+        return {
+            "items": [
+                {
+                    "id": item.id,
+                    "fact_text": item.fact_text,
+                    "category": item.category,
+                    "source": item.source,
+                    "status": item.status,
+                    "created_at": _iso(item.created_at),
+                    "updated_at": _iso(item.updated_at),
+                }
+                for item in items
+            ]
+        }
+
+    @app.delete("/v1/memories/{memory_id}", status_code=status.HTTP_204_NO_CONTENT)
+    async def delete_memory(
+        memory_id: uuid.UUID,
+        auth: AuthContext = Depends(require_auth),
+    ) -> Response:
+        if not app.state.store.delete_memory(user_id=auth.user_id, memory_id=str(memory_id)):
+            raise APIError(
+                status_code=status.HTTP_404_NOT_FOUND,
+                code="MEMORY_NOT_FOUND",
+                message="Memory not found.",
+            )
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @app.delete("/v1/account")
+    async def delete_account(
+        payload: AccountDeletionRequest,
+        auth: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if payload.confirmation != "DELETE MY ACCOUNT":
+            raise APIError(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="ACCOUNT_DELETION_CONFIRMATION_REQUIRED",
+                message="Enter the exact account-deletion confirmation phrase.",
+            )
+        delete_account_fn = getattr(app.state.store, "delete_user_account", None)
+        if delete_account_fn is None:
+            raise APIError(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="ACCOUNT_DELETION_UNAVAILABLE",
+                message="Account deletion is unavailable in this runtime.",
+                retryable=True,
+            )
+        result = delete_account_fn(user_id=auth.user_id)
+        return {"status": result["status"], "deleted_at": _iso(result["deleted_at"])}
 
     return app
 

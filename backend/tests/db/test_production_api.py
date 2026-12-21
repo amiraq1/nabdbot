@@ -479,6 +479,14 @@ def test_postgres_approval_decision_executes_once_and_duplicate_event_deduplicat
     assert state["outbox"] == [("delivered",)]
     assert state["audit"] == [("intent", "pending"), ("outcome", "success")]
 
+    consumed_again = ctx.client.post(
+        f"/v1/approvals/{approval['id']}/decision",
+        headers=ctx.headers(user),
+        json={"decision": "reject", "action_hash": approval["action_hash"]},
+    )
+    assert consumed_again.status_code == 409
+    assert consumed_again.json()["error"]["code"] == "APPROVAL_ALREADY_CONSUMED"
+
     from psycopg.types.json import Jsonb
 
     with psycopg.connect(ctx.owner_dsn) as conn, conn.transaction():
@@ -1041,3 +1049,261 @@ def test_postgres_api_shutdown_finalizes_unstarted_stream_task(pg_api: ApiContex
         "minute": (1, 0),
         "day": (1, 0),
     }
+
+
+def _create_memory(ctx: ApiContext, user: dict[str, str], *, fact: str) -> str:
+    memory_id = str(uuid.uuid4())
+    with psycopg.connect(ctx.owner_dsn) as conn, conn.transaction():
+        conn.execute("SET LOCAL ROLE nabdbot_owner")
+        conn.execute("SELECT set_config('app.current_user_id', %s, true)", (user["user_id"],))
+        conn.execute(
+            "INSERT INTO public.memories (id, user_id, fact_text, source, status) "
+            "VALUES (%s, %s, %s, 'user_explicit', 'active')",
+            (memory_id, user["user_id"], fact),
+        )
+    return memory_id
+
+
+def test_postgres_approval_and_memory_routes_are_tenant_scoped_and_idempotent(
+    pg_api: ApiContext,
+) -> None:
+    ctx = pg_api
+    user_a = ctx.create_user("reviews-a")
+    user_b = ctx.create_user("reviews-b")
+    memory_id = _create_memory(ctx, user_a, fact="private memory")
+
+    own_memories = ctx.client.get("/v1/memories", headers=ctx.headers(user_a))
+    other_memories = ctx.client.get("/v1/memories", headers=ctx.headers(user_b))
+    assert own_memories.status_code == 200
+    assert [item["id"] for item in own_memories.json()["items"]] == [memory_id]
+    assert other_memories.status_code == 200
+    assert other_memories.json()["items"] == []
+
+    cross_delete = ctx.client.delete(
+        f"/v1/memories/{memory_id}", headers=ctx.headers(user_b)
+    )
+    assert cross_delete.status_code == 404
+    assert cross_delete.json()["error"]["code"] == "MEMORY_NOT_FOUND"
+    assert ctx.client.delete(
+        f"/v1/memories/{memory_id}", headers=ctx.headers(user_a)
+    ).status_code == 204
+    assert ctx.client.delete(
+        f"/v1/memories/{memory_id}", headers=ctx.headers(user_a)
+    ).status_code == 204
+    assert ctx.client.get("/v1/memories", headers=ctx.headers(user_a)).json()["items"] == []
+
+    approval = _create_pending_approval(ctx, user_a)
+    assert ctx.client.get("/v1/approvals", headers=ctx.headers(user_a)).json()["items"][0]["id"] == approval["id"]
+    assert ctx.client.get("/v1/approvals", headers=ctx.headers(user_b)).json()["items"] == []
+    hidden_decision = ctx.client.post(
+        f"/v1/approvals/{approval['id']}/decision",
+        headers=ctx.headers(user_b),
+        json={"decision": "approve", "action_hash": approval["action_hash"]},
+    )
+    assert hidden_decision.status_code == 404
+    assert hidden_decision.json()["error"]["code"] == "APPROVAL_NOT_FOUND"
+    rejected = ctx.client.post(
+        f"/v1/approvals/{approval['id']}/decision",
+        headers=ctx.headers(user_a),
+        json={"decision": "reject", "action_hash": approval["action_hash"]},
+    )
+    assert rejected.status_code == 200
+    assert rejected.json()["status"] == "rejected"
+    decided_again = ctx.client.post(
+        f"/v1/approvals/{approval['id']}/decision",
+        headers=ctx.headers(user_a),
+        json={"decision": "approve", "action_hash": approval["action_hash"]},
+    )
+    assert decided_again.status_code == 409
+    assert decided_again.json()["error"]["code"] == "APPROVAL_ALREADY_DECIDED"
+
+
+def test_postgres_approval_expiry_and_concurrent_decision_have_one_winner(
+    pg_api: ApiContext,
+) -> None:
+    ctx = pg_api
+    user = ctx.create_user("approval-race-expiry")
+    expired = _create_pending_approval(ctx, user, expires_in_seconds=0.3)
+    _wait_for_approval_expiry(ctx, expired)
+    expired_list = ctx.client.get("/v1/approvals", headers=ctx.headers(user))
+    assert all(item["id"] != expired["id"] for item in expired_list.json()["items"])
+    expired_decision = ctx.client.post(
+        f"/v1/approvals/{expired['id']}/decision",
+        headers=ctx.headers(user),
+        json={"decision": "approve", "action_hash": expired["action_hash"]},
+    )
+    assert expired_decision.status_code == 410
+    assert expired_decision.json()["error"]["code"] == "APPROVAL_EXPIRED"
+
+    approval = _create_pending_approval(ctx, user)
+    barrier = threading.Barrier(2)
+
+    def decide(choice: str) -> int:
+        barrier.wait(timeout=10)
+        response = ctx.client.post(
+            f"/v1/approvals/{approval['id']}/decision",
+            headers=ctx.headers(user),
+            json={"decision": choice, "action_hash": approval["action_hash"]},
+        )
+        return response.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        statuses = list(executor.map(decide, ("approve", "reject")))
+    assert statuses.count(200) == 1, statuses
+    assert statuses.count(409) == 1, statuses
+
+
+def _create_account_for_deletion(ctx: ApiContext, subject: str) -> dict[str, str]:
+    session = ctx.store.create_oidc_session(
+        provider_subject=subject,
+        email=f"delete-{uuid.uuid4().hex}@example.invalid",
+        display_name="Deletion Test",
+        device_id="deletion-device",
+        max_sessions=5,
+        refresh_token_ttl_days=30,
+    )
+    ctx.user_ids.append(session["user_id"])
+    return {
+        **{key: str(value) for key, value in session.items()},
+        "access_token": issue_access_token(
+            ctx.settings,
+            user_id=session["user_id"],
+            session_id=session["session_id"],
+            ttl_seconds=900,
+        ),
+    }
+
+
+def _oidc_exchange(ctx: ApiContext, subject: str) -> Any:
+    verifier = "d" * 43
+    ctx.oidc.claims = {
+        "sub": subject,
+        "email": f"relogin-{uuid.uuid4().hex}@example.invalid",
+        "email_verified": True,
+        "name": "Reauthentication Test",
+    }
+    start = ctx.client.post(
+        "/v1/auth/oidc/start",
+        json={"redirect_uri": REDIRECT_URI, "code_challenge": pkce_s256(verifier)},
+    )
+    assert start.status_code == 201, start.text
+    state = start.json()["state"]
+    ctx.challenge_hashes.append(hashlib.sha256(state.encode("utf-8")).hexdigest())
+    return ctx.client.post(
+        "/v1/auth/oidc/exchange",
+        json={
+            "code": "deletion-test-code",
+            "state": state,
+            "code_verifier": verifier,
+            "redirect_uri": REDIRECT_URI,
+            "device_id": "relogin-device",
+        },
+    )
+
+
+def test_postgres_account_deletion_revokes_sessions_cascades_data_and_blocks_oidc_reauth(
+    pg_api: ApiContext,
+) -> None:
+    ctx = pg_api
+    subject = f"deleted-subject-{uuid.uuid4().hex}"
+    user = _create_account_for_deletion(ctx, subject)
+    _create_memory(ctx, user, fact="delete with account")
+    _create_pending_approval(ctx, user)
+
+    bad_confirmation = ctx.client.request(
+        "DELETE",
+        "/v1/account",
+        headers=ctx.headers(user),
+        json={"confirmation": "delete"},
+    )
+    assert bad_confirmation.status_code == 400
+    assert ctx.store.is_session_active(user_id=user["user_id"], session_id=user["session_id"])
+
+    deleted = ctx.client.request(
+        "DELETE",
+        "/v1/account",
+        headers=ctx.headers(user),
+        json={"confirmation": "DELETE MY ACCOUNT"},
+    )
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["status"] == "deleted"
+    assert not ctx.store.is_session_active(user_id=user["user_id"], session_id=user["session_id"])
+    assert ctx.client.post(
+        "/v1/auth/refresh", json={"refresh_token": user["refresh_token"]}
+    ).status_code == 401
+    for endpoint in ("/v1/approvals", "/v1/memories"):
+        assert ctx.client.get(endpoint, headers=ctx.headers(user)).status_code == 401
+    assert ctx.client.request(
+        "DELETE",
+        "/v1/account", headers=ctx.headers(user), json={"confirmation": "DELETE MY ACCOUNT"}
+    ).status_code == 401
+
+    subject_hash = hashlib.sha256(f"google:{subject}".encode("utf-8")).hexdigest()
+    with psycopg.connect(ctx.owner_dsn) as conn, conn.transaction():
+        conn.execute("SET LOCAL ROLE nabdbot_owner")
+        conn.execute("SELECT set_config('app.current_user_id', %s, true)", (user["user_id"],))
+        conn.execute("SELECT set_config('app.account_deletion', 'true', true)")
+        tombstone = conn.execute(
+            "SELECT provider, subject_hash FROM public.deleted_oidc_identity_hashes "
+            "WHERE provider = 'google' AND subject_hash = %s",
+            (subject_hash,),
+        ).fetchone()
+        assert tombstone == ("google", subject_hash)
+        assert subject not in repr(tombstone)
+        counts = conn.execute(
+            """
+            SELECT
+                (SELECT count(*) FROM public.users WHERE id = %s),
+                (SELECT count(*) FROM public.sessions WHERE user_id = %s),
+                (SELECT count(*) FROM public.refresh_tokens WHERE user_id = %s),
+                (SELECT count(*) FROM public.memories WHERE user_id = %s),
+                (SELECT count(*) FROM public.approvals WHERE user_id = %s)
+            """,
+            (user["user_id"],) * 5,
+        ).fetchone()
+        assert counts == (0, 0, 0, 0, 0)
+
+    relogin = _oidc_exchange(ctx, subject)
+    assert relogin.status_code == 401
+    assert relogin.json()["error"]["code"] == "ACCOUNT_DELETED"
+
+
+def test_postgres_account_deletion_rolls_back_all_changes_on_tombstone_failure(
+    pg_api: ApiContext,
+) -> None:
+    ctx = pg_api
+    subject = f"rollback-subject-{uuid.uuid4().hex}"
+    user = _create_account_for_deletion(ctx, subject)
+    memory_id = _create_memory(ctx, user, fact="must survive rollback")
+    suffix = uuid.uuid4().hex
+    function_name = f"test_fail_oidc_tombstone_{suffix}"
+    trigger_name = f"test_fail_oidc_tombstone_trigger_{suffix}"
+    with psycopg.connect(ctx.owner_dsn) as conn, conn.transaction():
+        conn.execute("SET LOCAL ROLE nabdbot_owner")
+        conn.execute(
+            f"CREATE FUNCTION public.{function_name}() RETURNS trigger LANGUAGE plpgsql "
+            "AS $$ BEGIN RAISE EXCEPTION 'injected identity tombstone failure'; END $$"
+        )
+        conn.execute(
+            f"CREATE TRIGGER {trigger_name} BEFORE INSERT ON public.deleted_oidc_identity_hashes "
+            f"FOR EACH ROW EXECUTE FUNCTION public.{function_name}()"
+        )
+    try:
+        with pytest.raises(Exception, match="injected identity tombstone failure"):
+            ctx.client.request(
+                "DELETE",
+                "/v1/account",
+                headers=ctx.headers(user),
+                json={"confirmation": "DELETE MY ACCOUNT"},
+            )
+    finally:
+        with psycopg.connect(ctx.owner_dsn) as conn, conn.transaction():
+            conn.execute("SET LOCAL ROLE nabdbot_owner")
+            conn.execute(f"DROP TRIGGER IF EXISTS {trigger_name} ON public.deleted_oidc_identity_hashes")
+            conn.execute(f"DROP FUNCTION IF EXISTS public.{function_name}()")
+
+    assert ctx.store.is_session_active(user_id=user["user_id"], session_id=user["session_id"])
+    assert ctx.client.get("/v1/memories", headers=ctx.headers(user)).json()["items"][0]["id"] == memory_id
+    assert ctx.client.post(
+        "/v1/auth/refresh", json={"refresh_token": user["refresh_token"]}
+    ).status_code == 200

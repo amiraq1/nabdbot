@@ -10,6 +10,7 @@ from .memory_store import (
     SSETicketRecord,
 )
 from .postgres_store import (
+    DeletedOIDCIdentityError,
     OIDCChallengeError,
     PostgresConfigurationError,
     PostgresStore,
@@ -21,6 +22,7 @@ __all__ = [
     "InMemoryStore",
     "PostgresConfigurationError",
     "PostgresStore",
+    "DeletedOIDCIdentityError",
     "OIDCChallengeError",
     "SessionLimitError",
     "MessageRecord",
