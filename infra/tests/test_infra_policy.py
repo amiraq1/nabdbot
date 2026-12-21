@@ -160,6 +160,13 @@ def test_runtime_role_membership_sql_only_grants_each_service_its_one_role() -> 
     assert "REVOKE nabdbot_owner" in sql
     for login in ("nabdbot_app_login", "nabdbot_admin_login", "nabdbot_worker_login"):
         assert f"{login} WITH LOGIN NOINHERIT" in sql
+    for variable, environment_variable in (
+        ("app_password", "NABDBOT_APP_DB_PASSWORD"),
+        ("admin_password", "NABDBOT_ADMIN_DB_PASSWORD"),
+        ("worker_password", "NABDBOT_WORKER_DB_PASSWORD"),
+    ):
+        getter = f"\\getenv {variable} {environment_variable}"
+        assert sql.index(getter) < sql.index(f":'{variable}'")
     assert "NOBYPASSRLS" in sql and "NOSUPERUSER" in sql and "NOCREATEROLE" in sql
     checker = (ROOT / "infra" / "scripts" / "check_runtime_roles.py").read_text(encoding="utf-8")
     for role in ("nabdbot_app", "nabdbot_admin", "nabdbot_worker", "nabdbot_audit", "nabdbot_owner"):

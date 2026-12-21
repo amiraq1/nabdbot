@@ -1,4 +1,7 @@
 \set ON_ERROR_STOP on
+\getenv app_password NABDBOT_APP_DB_PASSWORD
+\getenv admin_password NABDBOT_ADMIN_DB_PASSWORD
+\getenv worker_password NABDBOT_WORKER_DB_PASSWORD
 
 -- These login principals are distinct from the migration-owned NOLOGIN roles.
 -- Their passwords arrive only from the ignored local env file or production secret store.
@@ -43,7 +46,3 @@ SELECT format(
 \gexec
 REVOKE nabdbot_owner, nabdbot_app, nabdbot_audit, nabdbot_admin FROM nabdbot_worker_login;
 GRANT nabdbot_worker TO nabdbot_worker_login;
-
-\getenv app_password NABDBOT_APP_DB_PASSWORD
-\getenv admin_password NABDBOT_ADMIN_DB_PASSWORD
-\getenv worker_password NABDBOT_WORKER_DB_PASSWORD
