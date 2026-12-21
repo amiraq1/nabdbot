@@ -61,6 +61,8 @@ class SSETimings(_StrictModel):
 
 class ModelGatewayTimings(_StrictModel):
     request_timeout_seconds: StrictInt = Field(ge=10, le=60)
+    total_deadline_seconds: StrictInt = Field(ge=10, le=600)
+    max_output_bytes: StrictInt = Field(ge=65536, le=4194304)
     total_stream_timeout_seconds: StrictInt = Field(ge=10, le=600)
     max_stream_output_bytes: StrictInt = Field(65536, ge=65536, le=4194304)
     max_retries: StrictInt = Field(ge=0, le=3)
@@ -69,6 +71,10 @@ class ModelGatewayTimings(_StrictModel):
 
     @model_validator(mode="after")
     def _validate_gateway_invariants(self) -> ModelGatewayTimings:
+        if self.total_deadline_seconds < self.request_timeout_seconds:
+            raise ValueError(
+                "model_gateway.total_deadline_seconds must be >= request_timeout_seconds"
+            )
         if self.total_stream_timeout_seconds < self.request_timeout_seconds:
             raise ValueError(
                 "model_gateway.total_stream_timeout_seconds must be >= request_timeout_seconds"

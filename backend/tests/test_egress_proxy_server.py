@@ -82,13 +82,21 @@ class TestEgressProxyServer(unittest.TestCase):
             return self._public_resolver(host, port)
 
         with _running_proxy(BACKEND_POLICY, resolver=resolver, connector=self._connector) as address:
-            allowed, _ = _connect_status(address, "accounts.google.com:443")
+            google_allowed, _ = _connect_status(address, "accounts.google.com:443")
+            cloudflare_allowed, _ = _connect_status(address, "api.cloudflare.com:443")
             denied, _ = _connect_status(address, "example.com:443")
+            wrong_port, _ = _connect_status(address, "api.cloudflare.com:80")
 
-        self.assertEqual(allowed, 200)
+        self.assertEqual(google_allowed, 200)
+        self.assertEqual(cloudflare_allowed, 200)
         self.assertEqual(denied, 403)
-        self.assertEqual(calls, ["accounts.google.com"])
-        self.assertEqual(self.connected_ips, ["93.184.216.34"])
+        self.assertEqual(wrong_port, 403)
+        self.assertEqual(calls, ["accounts.google.com", "api.cloudflare.com"])
+        self.assertEqual(self.connected_ips, ["93.184.216.34", "93.184.216.34"])
+
+    def test_backend_cloudflare_allowlist_is_not_the_worker_policy(self) -> None:
+        self.assertIn("api.cloudflare.com", BACKEND_POLICY.allowed_hosts or set())
+        self.assertIsNone(WORKER_POLICY.allowed_hosts)
 
     def test_worker_policy_allows_public_https_but_rejects_non_443(self) -> None:
         with _running_proxy(WORKER_POLICY, resolver=self._public_resolver, connector=self._connector) as address:

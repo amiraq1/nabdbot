@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ipaddress
 import math
 import os
 from pathlib import Path
+import re
 from typing import Mapping
 from urllib.parse import parse_qsl, urlparse
 
@@ -18,8 +19,16 @@ DEFAULT_GOOGLE_JWKS_URI = "https://www.googleapis.com/oauth2/v3/certs"
 DEFAULT_GOOGLE_AUTHORIZATION_URI = "https://accounts.google.com/o/oauth2/v2/auth"
 DEFAULT_GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
 DEFAULT_EGRESS_PROXY_URL = "http://egress-proxy-backend:3128"
+_CLOUDFLARE_ACCOUNT_ID_RE = re.compile(r"[0-9a-fA-F]{32}\Z")
+_CLOUDFLARE_MODEL_ID_RE = re.compile(r"@cf/[A-Za-z0-9._/-]{1,190}\Z")
 BACKEND_EGRESS_HOSTS = frozenset(
-    {"accounts.google.com", "api.nomask.ai", "oauth2.googleapis.com", "www.googleapis.com"}
+    {
+        "accounts.google.com",
+        "api.cloudflare.com",
+        "api.nomask.ai",
+        "oauth2.googleapis.com",
+        "www.googleapis.com",
+    }
 )
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -183,6 +192,10 @@ class Settings:
     nomask_api_key: str | None = None
     nomask_model: str = DEFAULT_NOMASK_MODEL
     nomask_base_url: str = DEFAULT_NOMASK_BASE_URL
+    active_model_provider: str | None = None
+    cloudflare_account_id: str | None = None
+    cloudflare_api_token: str | None = field(default=None, repr=False)
+    cloudflare_model_id: str | None = None
     dev_bearer_token: str | None = None
     allow_localhost_dev_no_auth: bool = False
     dev_user_id: str = DEFAULT_DEV_USER_ID
@@ -212,6 +225,44 @@ class Settings:
         if normalized not in _ALLOWED_ENVS:
             raise ValueError("NABDBOT_ENV must be production, development, or test")
         object.__setattr__(self, "app_env", normalized)
+        selected_provider = _clean_optional(self.active_model_provider)
+        if selected_provider is not None:
+            selected_provider = selected_provider.lower()
+            if selected_provider not in {"nomask", "cloudflare", "dev-echo"}:
+                raise ValueError(
+                    "NABDBOT_MODEL_PROVIDER must be nomask, cloudflare, or dev-echo"
+                )
+            object.__setattr__(self, "active_model_provider", selected_provider)
+        object.__setattr__(
+            self, "cloudflare_account_id", _clean_optional(self.cloudflare_account_id)
+        )
+        object.__setattr__(
+            self, "cloudflare_api_token", _clean_optional(self.cloudflare_api_token)
+        )
+        object.__setattr__(self, "cloudflare_model_id", _clean_optional(self.cloudflare_model_id))
+        if selected_provider == "cloudflare":
+            missing_cloudflare = [
+                name
+                for name, value in (
+                    ("CLOUDFLARE_ACCOUNT_ID", self.cloudflare_account_id),
+                    ("CLOUDFLARE_API_TOKEN", self.cloudflare_api_token),
+                    ("CLOUDFLARE_MODEL_ID", self.cloudflare_model_id),
+                )
+                if not value
+            ]
+            if missing_cloudflare:
+                raise ValueError(
+                    "Cloudflare Workers AI selected but required configuration is missing: "
+                    + ", ".join(missing_cloudflare)
+                )
+            if not _CLOUDFLARE_ACCOUNT_ID_RE.fullmatch(self.cloudflare_account_id or ""):
+                raise ValueError("CLOUDFLARE_ACCOUNT_ID must be a 32-character hexadecimal ID")
+            if not _CLOUDFLARE_MODEL_ID_RE.fullmatch(self.cloudflare_model_id or ""):
+                raise ValueError("CLOUDFLARE_MODEL_ID must be a Cloudflare @cf model ID")
+            if "//" in (self.cloudflare_model_id or "") or "/../" in (
+                f"/{self.cloudflare_model_id or ''}/"
+            ):
+                raise ValueError("CLOUDFLARE_MODEL_ID contains an invalid path segment")
         if self.egress_proxy_url is not None:
             _validate_egress_proxy_url(self.egress_proxy_url)
         ttl = self.security_floor_manifest_ttl_seconds
@@ -229,6 +280,27 @@ class Settings:
             _parse_trusted_proxy_cidrs(",".join(self.trusted_proxy_cidrs)),
         )
 
+    @property
+    def effective_model_provider(self) -> str:
+        """Return the explicitly selected provider or the legacy dev-echo/NoMask mode."""
+        if self.active_model_provider is not None:
+            return self.active_model_provider
+        return "nomask" if self.nomask_api_key else "dev-echo"
+
+    @property
+    def model_quota_provider(self) -> str:
+        """Use the selected provider for quotas, retaining NoMask's legacy default key."""
+        return self.active_model_provider or "nomask"
+
+    @property
+    def model_quota_id(self) -> str:
+        """Return the provider model identifier used by the quota registry."""
+        if self.active_model_provider == "cloudflare":
+            # The registry stores the model slug (for example gpt-oss-120b),
+            # while the API request requires Cloudflare's full @cf/... ID.
+            return (self.cloudflare_model_id or "").rsplit("/", 1)[-1]
+        return self.nomask_model
+
     def validate_production(self) -> None:
         """Fail startup unless production has its required database/auth/provider config."""
         if self.app_env != "production":
@@ -239,8 +311,20 @@ class Settings:
             "NABDBOT_OIDC_CLIENT_ID": self.oidc_client_id,
             "NABDBOT_EGRESS_PROXY_URL": self.egress_proxy_url,
             "NABDBOT_JWT_SECRET": self.jwt_secret,
-            "NOMASK_API_KEY": self.nomask_api_key,
         }
+        provider = self.effective_model_provider
+        if provider == "nomask":
+            required["NOMASK_API_KEY"] = self.nomask_api_key
+        elif provider == "cloudflare":
+            required.update(
+                {
+                    "CLOUDFLARE_ACCOUNT_ID": self.cloudflare_account_id,
+                    "CLOUDFLARE_API_TOKEN": self.cloudflare_api_token,
+                    "CLOUDFLARE_MODEL_ID": self.cloudflare_model_id,
+                }
+            )
+        else:
+            required["NABDBOT_MODEL_PROVIDER"] = None
         missing = sorted(name for name, value in required.items() if not value)
         if not self.oidc_redirect_uris:
             missing.append("NABDBOT_OIDC_REDIRECT_URIS")
@@ -256,7 +340,12 @@ class Settings:
             )
         validate_production_postgres_dsn(self.database_url)
         validate_production_postgres_dsn(self.security_floor_admin_database_url)
-        _require_approved_https_endpoint("NOMASK_BASE_URL", self.nomask_base_url)
+        if provider == "nomask":
+            _require_approved_https_endpoint("NOMASK_BASE_URL", self.nomask_base_url)
+        elif provider == "cloudflare":
+            _require_approved_https_endpoint(
+                "CLOUDFLARE_API_URL", "https://api.cloudflare.com"
+            )
         for name, uri in (
             ("NABDBOT_OIDC_JWKS_URI", self.oidc_jwks_uri),
             ("NABDBOT_OIDC_AUTHORIZATION_URI", self.oidc_authorization_uri),
@@ -286,6 +375,10 @@ class Settings:
             nomask_base_url=(
                 _clean_optional(source.get("NOMASK_BASE_URL")) or DEFAULT_NOMASK_BASE_URL
             ).rstrip("/"),
+            active_model_provider=_clean_optional(source.get("NABDBOT_MODEL_PROVIDER")),
+            cloudflare_account_id=_clean_optional(source.get("CLOUDFLARE_ACCOUNT_ID")),
+            cloudflare_api_token=_clean_optional(source.get("CLOUDFLARE_API_TOKEN")),
+            cloudflare_model_id=_clean_optional(source.get("CLOUDFLARE_MODEL_ID")),
             dev_bearer_token=_clean_optional(source.get("NABDBOT_DEV_TOKEN")),
             allow_localhost_dev_no_auth=_parse_bool_flag(
                 source.get("NABDBOT_ALLOW_LOCALHOST_DEV")

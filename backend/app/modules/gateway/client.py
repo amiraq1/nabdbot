@@ -14,6 +14,7 @@ from app.core.config import Settings
 from app.core.timings import TimingsConfig
 
 NOMASK_PROVIDER = "nomask"
+CLOUDFLARE_PROVIDER = "cloudflare"
 DEV_ECHO_PROVIDER = "dev-echo"
 DEV_ECHO_MODEL = "dev-echo"
 PROVIDER_ORDER = (NOMASK_PROVIDER,)
@@ -138,7 +139,21 @@ class ModelGateway:
         self._timings = timings
         self._transport = transport
         self._sleep = sleep_fn
-        self.provider_order = PROVIDER_ORDER
+        self.provider_order = (
+            (settings.active_model_provider,)
+            if settings.active_model_provider is not None
+            else PROVIDER_ORDER
+        )
+        self._cloudflare_adapter = None
+        if settings.effective_model_provider == CLOUDFLARE_PROVIDER:
+            from .cloudflare import CloudflareWorkersAIAdapter
+
+            self._cloudflare_adapter = CloudflareWorkersAIAdapter(
+                settings,
+                timings,
+                transport=transport,
+                sleep_fn=sleep_fn,
+            )
 
     def _proxy_options(self) -> dict[str, str]:
         if self._settings.egress_proxy_url:
@@ -160,6 +175,11 @@ class ModelGateway:
         request_id: str | None = None,
         provider_key: str | None = None,
     ) -> GatewayResult:
+        if self._cloudflare_adapter is not None:
+            return await self._cloudflare_adapter.generate_chat_reply(
+                messages=messages,
+                request_id=request_id,
+            )
         effective_key = (
             provider_key
             if provider_key is not None
@@ -181,6 +201,13 @@ class ModelGateway:
         request_id: str | None = None,
         provider_key: str | None = None,
     ) -> AsyncIterator[GatewayStreamItem]:
+        if self._cloudflare_adapter is not None:
+            async for item in self._cloudflare_adapter.stream_chat_reply(
+                messages=messages,
+                request_id=request_id,
+            ):
+                yield item
+            return
         effective_key = (
             provider_key
             if provider_key is not None
