@@ -29,11 +29,33 @@ def test_worker_settings_require_tls_only_in_production() -> None:
         WorkerSettings(database_url=base + "?sslmode=prefer", worker_id="worker")
     for mode in ("require", "verify-ca", "verify-full"):
         settings = WorkerSettings(
-            database_url=base + f"?sslmode={mode}", worker_id="worker", app_env="production"
+            database_url=base + f"?sslmode={mode}",
+            worker_id="worker",
+            app_env="production",
+            egress_proxy_url="http://egress-proxy-worker:3129",
         )
         assert settings.app_env == "production"
     local = WorkerSettings(database_url=base, worker_id="worker", app_env="test")
     assert local.database_url == base
+
+
+def test_worker_proxy_is_dedicated_and_mandatory_in_production() -> None:
+    base = "postgresql://worker:password@db.example.invalid/nabdbot?sslmode=require"
+    for invalid_url in (
+        "http://egress-proxy-backend:3128",
+        "http://egress-proxy-worker:3128",
+        "https://egress-proxy-worker:3129",
+    ):
+        with pytest.raises(ValueError, match="NABDBOT_WORKER_EGRESS_PROXY_URL"):
+            WorkerSettings(
+                database_url=base,
+                worker_id="worker",
+                app_env="test",
+                egress_proxy_url=invalid_url,
+            )
+
+    with pytest.raises(ValueError, match="NABDBOT_WORKER_EGRESS_PROXY_URL"):
+        WorkerSettings(database_url=base, worker_id="worker", app_env="production")
 
 
 def test_worker_settings_validate_bounds_and_identifier() -> None:

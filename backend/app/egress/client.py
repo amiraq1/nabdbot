@@ -1,14 +1,13 @@
-"""Concrete bounded outbound HTTP client using the SEC-03 policy helpers.
+"""Bounded outbound HTTP client that always routes through an explicit CONNECT proxy.
 
-Connections are made to a validated numeric IP, never the original hostname.
-For HTTPS the original DNS hostname remains the TLS SNI and certificate name.
-Redirects are handled explicitly and every new hop is independently resolved
-and validated before another socket is opened.
+The proxy resolves and validates destination addresses for every CONNECT; this
+client keeps the URL hostname for TLS SNI/certificate checks and revalidates each
+redirect before opening the next proxy tunnel.
 """
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 import http.client
 import math
@@ -20,15 +19,13 @@ from typing import Callable, Iterable
 from urllib.parse import urlsplit
 
 from .policy import (
-    DNSResolutionResult,
     EgressPolicy,
     RedirectValidationError,
     ResponseValidationError,
     ValidatedURL,
     decompress_with_limit,
     load_egress_policy,
-    resolve_and_validate,
-    validate_redirect_hop,
+    validate_redirect_target,
     validate_response_headers,
     validate_url,
 )
@@ -52,12 +49,125 @@ class SafeEgressResponse:
 
 
 Connector = Callable[[str, int, float], socket.socket]
-Resolver = Callable[..., Iterable[object]]
 
 
-def _connect_numeric_ip(ip: str, port: int, timeout: float) -> socket.socket:
-    """Connect only to a numeric address supplied by the validated policy result."""
-    return socket.create_connection((ip, port), timeout=timeout)
+def _make_proxy_connector(
+    proxy_url: str,
+    resolver: Callable[[str, int, float], Iterable[tuple]],
+) -> Connector:
+    parsed = urlsplit(proxy_url)
+    try:
+        proxy_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("egress_proxy_url is malformed") from exc
+    if (
+        parsed.scheme != "http"
+        or not parsed.hostname
+        or proxy_port is None
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("egress_proxy_url must be an HTTP proxy URL without credentials or path")
+
+    def connect(target_host: str, target_port: int, timeout: float) -> socket.socket:
+        if target_port != 443:
+            raise SafeEgressError(
+                "EGRESS_PROXY_DENIED", "The egress proxy permits CONNECT to port 443 only."
+            )
+        deadline = time.monotonic() + timeout
+
+        def remaining() -> float:
+            value = deadline - time.monotonic()
+            if value <= 0:
+                raise socket.timeout("proxy connection exceeded its deadline")
+            return value
+
+        addresses = list(resolver(parsed.hostname, proxy_port, remaining()))
+        if not addresses:
+            raise OSError("egress proxy hostname resolved to no addresses")
+        last_error: OSError | None = None
+        host = f"[{target_host}]" if ":" in target_host else target_host
+        authority = f"{host}:{target_port}"
+        for family, socktype, proto, _canonname, sockaddr in addresses:
+            proxy_socket = socket.socket(family, socktype, proto)
+            try:
+                proxy_socket.settimeout(remaining())
+                proxy_socket.connect(sockaddr)
+                proxy_socket.settimeout(remaining())
+                proxy_socket.sendall(
+                    (
+                        f"CONNECT {authority} HTTP/1.1\r\n"
+                        f"Host: {authority}\r\n"
+                        "Proxy-Connection: keep-alive\r\n\r\n"
+                    ).encode("ascii")
+                )
+                status_line = _read_socket_line(proxy_socket, 8192, deadline=deadline)
+                parts = status_line[:-2].split(b" ", 2)
+                if (
+                    len(parts) != 3
+                    or parts[0] not in {b"HTTP/1.0", b"HTTP/1.1"}
+                    or not parts[1].isdigit()
+                ):
+                    raise SafeEgressError(
+                        "EGRESS_PROXY_INVALID_RESPONSE", "The egress proxy returned an invalid response."
+                    )
+                status = int(parts[1])
+                header_bytes = 0
+                header_count = 0
+                while True:
+                    line = _read_socket_line(proxy_socket, 8192, deadline=deadline)
+                    header_bytes += len(line)
+                    header_count += 1
+                    if header_bytes > 16 * 1024 or header_count > 64:
+                        raise SafeEgressError(
+                            "EGRESS_PROXY_INVALID_RESPONSE", "The egress proxy response exceeded limits."
+                        )
+                    if line == b"\r\n":
+                        break
+                    if b":" not in line:
+                        raise SafeEgressError(
+                            "EGRESS_PROXY_INVALID_RESPONSE", "The egress proxy returned invalid headers."
+                        )
+                if status != 200:
+                    raise SafeEgressError(
+                        "EGRESS_PROXY_DENIED", "The egress proxy rejected the CONNECT request."
+                    )
+                return proxy_socket
+            except OSError as exc:
+                last_error = exc
+                proxy_socket.close()
+            except BaseException:
+                proxy_socket.close()
+                raise
+        if last_error is not None:
+            raise last_error
+        raise OSError("no usable egress proxy address")
+
+    return connect
+
+
+def _read_socket_line(sock: socket.socket, limit: int, *, deadline: float | None = None) -> bytes:
+    data = bytearray()
+    while len(data) < limit:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("proxy CONNECT response exceeded its deadline")
+            sock.settimeout(remaining)
+        chunk = sock.recv(1)
+        if not chunk:
+            raise SafeEgressError(
+                "EGRESS_PROXY_CONNECTION_CLOSED", "The egress proxy closed the CONNECT request."
+            )
+        data.extend(chunk)
+        if data.endswith(b"\r\n"):
+            return bytes(data)
+    raise SafeEgressError(
+        "EGRESS_PROXY_INVALID_RESPONSE", "The egress proxy response line exceeded limits."
+    )
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
@@ -138,15 +248,17 @@ class SafeEgressClient:
         self,
         *,
         policy: EgressPolicy | None = None,
-        resolver: Resolver | None = None,
-        connector: Connector = _connect_numeric_ip,
+        proxy_url: str | None = None,
         ssl_context: ssl.SSLContext | None = None,
         connect_timeout_seconds: float = 5.0,
         read_timeout_seconds: float = 5.0,
     ) -> None:
         self.policy = policy or load_egress_policy()
-        self._resolver = resolver
-        self._connector = connector
+        if proxy_url is None:
+            raise ValueError("egress_proxy_url is required; direct egress is disabled")
+        self._resolver_capacity = BoundedSemaphore(4)
+        self._resolver_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="nabdbot-egress-dns")
+        self._connector = _make_proxy_connector(proxy_url, self._resolve_proxy_addresses)
         self._ssl_context = ssl_context or ssl.create_default_context()
         if (
             self._ssl_context.verify_mode != ssl.CERT_REQUIRED
@@ -163,10 +275,6 @@ class SafeEgressClient:
                 raise ValueError(f"{name} must be a positive finite number")
         self._connect_timeout = float(connect_timeout_seconds)
         self._read_timeout = float(read_timeout_seconds)
-        self._resolver_capacity = BoundedSemaphore(4)
-        self._resolver_pool = ThreadPoolExecutor(
-            max_workers=4, thread_name_prefix="nabdbot-egress-dns"
-        )
         self._closed = False
 
     def __enter__(self) -> "SafeEgressClient":
@@ -189,54 +297,26 @@ class SafeEgressClient:
             )
         return remaining
 
-    def _bounded_policy_call(self, function: Callable[..., object], *args: object,
-                             deadline: float, **kwargs: object) -> object:
+    def _resolve_proxy_addresses(
+        self, host: str, port: int, timeout: float
+    ) -> Iterable[tuple]:
         if self._closed:
             raise RuntimeError("SafeEgressClient is closed")
-        remaining = self._remaining(deadline)
-        if not self._resolver_capacity.acquire(timeout=remaining):
-            raise ResponseValidationError(
-                "EGRESS_TIMEOUT_EXCEEDED", "Outbound DNS validation exceeded its total deadline."
-            )
+        if not self._resolver_capacity.acquire(timeout=timeout):
+            raise socket.timeout("proxy DNS resolver capacity is exhausted")
         try:
-            future: Future[object] = self._resolver_pool.submit(function, *args, **kwargs)
+            future = self._resolver_pool.submit(
+                socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM
+            )
         except BaseException:
             self._resolver_capacity.release()
             raise
         future.add_done_callback(lambda _completed: self._resolver_capacity.release())
         try:
-            return future.result(timeout=self._remaining(deadline))
+            return future.result(timeout=timeout)
         except FutureTimeoutError as exc:
             future.cancel()
-            raise ResponseValidationError(
-                "EGRESS_TIMEOUT_EXCEEDED", "Outbound DNS validation exceeded its total deadline."
-            ) from exc
-
-    def _resolve_initial(self, target: ValidatedURL, deadline: float) -> DNSResolutionResult:
-        result = self._bounded_policy_call(
-            resolve_and_validate,
-            target.host,
-            target.port,
-            deadline=deadline,
-            resolver=self._resolver,
-            policy=self.policy,
-        )
-        assert isinstance(result, DNSResolutionResult)
-        return result
-
-    def _resolve_redirect(
-        self, current: ValidatedURL, location: str, hop_number: int, deadline: float
-    ):
-        result = self._bounded_policy_call(
-            validate_redirect_hop,
-            current,
-            location,
-            deadline=deadline,
-            hop_number=hop_number,
-            resolver=self._resolver,
-            policy=self.policy,
-        )
-        return result
+            raise socket.timeout("proxy DNS resolution exceeded its deadline") from exc
 
     @staticmethod
     def _host_header(target: ValidatedURL) -> str:
@@ -247,15 +327,14 @@ class SafeEgressClient:
     def _open_response(
         self,
         target: ValidatedURL,
-        dns: DNSResolutionResult,
         deadline: float,
         method: str,
     ) -> tuple[http.client.HTTPResponse, _PinnedHTTPConnection]:
         remaining = self._remaining(deadline)
         connection = _PinnedHTTPConnection(
             target,
-            str(dns.pinned_ips[0]),
-            dns.sni_host,
+            target.host,
+            target.host,
             connector=self._connector,
             ssl_context=self._ssl_context,
             deadline=deadline,
@@ -328,11 +407,10 @@ class SafeEgressClient:
             raise ValueError("Outbound method must be GET or HEAD")
         deadline = time.monotonic() + self.policy.request_timeout_seconds
         current = validate_url(url, policy=self.policy)
-        dns = self._resolve_initial(current, deadline)
         redirects = 0
 
         while True:
-            response, connection = self._open_response(current, dns, deadline, method)
+            response, connection = self._open_response(current, deadline, method)
             raw_headers = tuple(response.getheaders())
             locations = [value for name, value in raw_headers if name.lower() == "location"]
             if response.status in self._REDIRECT_STATUSES and locations:
@@ -341,12 +419,13 @@ class SafeEgressClient:
                     raise RedirectValidationError(
                         "SSRF_AMBIGUOUS_REDIRECT", "Multiple Location headers are forbidden."
                     )
-                hop = self._resolve_redirect(
-                    current, locations[0], redirects + 1, deadline
+                hop = validate_redirect_target(
+                    current,
+                    locations[0],
+                    hop_number=redirects + 1,
+                    policy=self.policy,
                 )
                 current = hop.validated_url
-                assert hop.dns_result is not None
-                dns = hop.dns_result
                 redirects += 1
                 continue
 

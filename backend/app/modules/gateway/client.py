@@ -140,6 +140,18 @@ class ModelGateway:
         self._sleep = sleep_fn
         self.provider_order = PROVIDER_ORDER
 
+    def _proxy_options(self) -> dict[str, str]:
+        if self._settings.egress_proxy_url:
+            return {"proxy": self._settings.egress_proxy_url}
+        if self._transport is None:
+            raise GatewayError(
+                "GATEWAY_EGRESS_PROXY_MISSING",
+                "The backend egress proxy is not configured.",
+                status_code=503,
+                retryable=False,
+            )
+        return {}
+
     async def generate_chat_reply(
         self,
         *,
@@ -254,6 +266,7 @@ class ModelGateway:
             timeout=timeout,
             transport=self._transport,
             trust_env=False,
+            **self._proxy_options(),
         ) as client:
             for attempt in range(max_retries + 1):
                 try:
@@ -372,6 +385,7 @@ class ModelGateway:
             timeout=timeout,
             transport=self._transport,
             trust_env=False,
+            **self._proxy_options(),
         ) as client:
             for attempt in range(max_retries + 1):
                 emitted = False

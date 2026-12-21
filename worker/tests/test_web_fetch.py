@@ -11,6 +11,7 @@ from backend.app.egress import (
     SafeEgressResponse,
 )
 from worker.__main__ import build_tool_registry
+from worker.config import WorkerSettings
 from worker.runtime import ToolExecutionFailure
 from worker.web_fetch import (
     MAX_FETCH_ATTEMPTS,
@@ -62,7 +63,13 @@ def _execute(handler: WebFetchHandler, arguments: dict[str, object]):
 
 
 def test_production_tool_registry_registers_web_fetch_only() -> None:
-    registry = build_tool_registry()
+    settings = WorkerSettings(
+        database_url="postgresql://worker@localhost/nabdbot?sslmode=verify-full",
+        worker_id="unit-test",
+        app_env="test",
+        egress_proxy_url="http://egress-proxy-worker:3129",
+    )
+    registry = build_tool_registry(settings)
     registration = registry.resolve("web_fetch", 1)
 
     assert registry.registered_count == 1
@@ -77,6 +84,8 @@ def test_production_tool_registry_registers_web_fetch_only() -> None:
         {"url": "https://public.example/", "headers": {"Authorization": "Bearer x"}},
         {"url": "https://user:password@public.example/"},
         {"url": "https://public.example/", "method": "POST"},
+        {"url": "http://public.example/"},
+        {"url": "https://public.example:80/"},
         {"url": "http://10.0.0.4/"},
         {"url": 42},
         {"method": "GET"},

@@ -71,6 +71,8 @@ NABDBOT_DATABASE_URL=postgresql://nabdbot_app_login:$app_password@postgres:5432/
 NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL=postgresql://nabdbot_admin_login:$admin_password@postgres:5432/nabdbot?sslmode=verify-full&sslrootcert=/run/postgres-ca/ca.crt
 NABDBOT_WORKER_DATABASE_URL=postgresql://nabdbot_worker_login:$worker_password@postgres:5432/nabdbot?sslmode=verify-full&sslrootcert=/run/postgres-ca/ca.crt
 NABDBOT_ENV=production
+NABDBOT_EGRESS_PROXY_URL=http://egress-proxy-backend:3128
+NABDBOT_WORKER_EGRESS_PROXY_URL=http://egress-proxy-worker:3129
 NOMASK_API_KEY=local-smoke-placeholder-not-a-provider-credential
 NOMASK_MODEL=solar-mini-4-5
 NOMASK_BASE_URL=https://api.nomask.ai/v1

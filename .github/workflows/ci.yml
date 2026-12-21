@@ -135,7 +135,7 @@ jobs:
         run: docker compose --env-file infra/.env.example -f infra/docker-compose.yml config --quiet
 
   infra-container-smoke:
-    name: Build Images, Apply Migrations Twice & TLS Smoke Test
+    name: Build Images, Apply Migrations Twice & Egress/TLS Runtime Smoke Test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -225,14 +225,14 @@ jobs:
           format: "table"
 
   trivy-images:
-    name: Backend & Worker Image Scan (Trivy)
+    name: Backend, Worker & Egress Proxy Image Scan (Trivy)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Build backend and worker images for scanning
-        run: docker compose --env-file infra/.env.example -f infra/docker-compose.yml build backend worker
+      - name: Build backend, worker, and egress proxy images for scanning
+        run: docker compose --env-file infra/.env.example -f infra/docker-compose.yml build backend worker egress-proxy
 
       - name: Run Trivy scan for backend image
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
@@ -251,6 +251,17 @@ jobs:
           version: "v0.69.3"
           scan-type: "image"
           image-ref: "nabdbot-worker:local"
+          scanners: "vuln,secret"
+          severity: "CRITICAL"
+          exit-code: "1"
+          format: "table"
+
+      - name: Run Trivy scan for egress proxy image
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          version: "v0.69.3"
+          scan-type: "image"
+          image-ref: "nabdbot-egress-proxy:local"
           scanners: "vuln,secret"
           severity: "CRITICAL"
           exit-code: "1"

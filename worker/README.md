@@ -13,13 +13,13 @@
 ## handler الإنتاجي `web_fetch`
 
 - يقبل مخطط الإصدار 1 فقط مع `url` نصي مطلوب و`method` اختياري يساوي `GET` أو `HEAD`؛ تُرفض المفاتيح الأخرى، بما فيها الرؤوس وبيانات الاعتماد، ولا تُمرّر بيانات الموصل أو الوجهة إلى الطلب.
-- جميع الطلبات تمر عبر `SafeEgressClient`: يسمح فقط بـ HTTP(S) والمنافذ المقررة، ويفحص DNS/IP ويثبّت عنوان الاتصال، ويتحقق من TLS، ويعيد فحص كل تحويل، مع مهلة كلية 15 ثانية و3 تحويلات كحد أقصى و2 MiB للبيانات المفكوكة ونسبة فك ضغط 10:1.
+- جميع الطلبات تمر عبر `SafeEgressClient` إلى وكيل الخروج المخصص للعامل عبر `NABDBOT_WORKER_EGRESS_PROXY_URL`؛ يقبل `web_fetch` HTTPS على المنفذ 443 فقط ويرفض HTTP/80. يحل الوكيل DNS ويفحص كل عناوين A/AAAA ثم يتصل بعنوان IP مُتحقق منه، بينما يبقى TLS بين العامل والمضيف النهائي مع التحقق من الشهادة واسم المضيف. يعيد العامل فحص كل تحويل، مع مهلة كلية 15 ثانية و3 تحويلات كحد أقصى و2 MiB للبيانات المفكوكة ونسبة فك ضغط 10:1.
 - يسجل سجل التدقيق معاينة UTF-8 منقّحة حتى 8 KiB فقط، مع الحالة ونوع المحتوى والحجم وعدد التحويلات. تُسجل قرارات السياسة كـ `denied` والأخطاء العابرة بعد محاولة واحدة إضافية كـ `error`، ثم يُنهى التشغيل بالفشل؛ لا توجد إعادة تنفيذ غير محدودة.
 - الأنواع غير المسجلة تبقى غير قابلة للتنفيذ ويعاد حدثها إلى outbox دون استهلاك الموافقة.
 
 ## التشغيل والاختبارات
 
-متغيرات التشغيل: `NABDBOT_WORKER_DATABASE_URL` و`NABDBOT_WORKER_ID` (اختياري؛ الافتراضي اسم الجهاز والعملية) و`NABDBOT_ENV`، إضافةً إلى `NABDBOT_WORKER_POLL_SECONDS` و`NABDBOT_WORKER_BATCH_SIZE` و`NABDBOT_WORKER_LEASE_SECONDS` و`NABDBOT_WORKER_CONNECT_TIMEOUT`.
+متغيرات التشغيل: `NABDBOT_WORKER_DATABASE_URL` و`NABDBOT_WORKER_EGRESS_PROXY_URL` (مطلوب في production، ويشير إلى مستمع العامل فقط) و`NABDBOT_WORKER_ID` (اختياري؛ الافتراضي اسم الجهاز والعملية) و`NABDBOT_ENV`، إضافةً إلى `NABDBOT_WORKER_POLL_SECONDS` و`NABDBOT_WORKER_BATCH_SIZE` و`NABDBOT_WORKER_LEASE_SECONDS` و`NABDBOT_WORKER_CONNECT_TIMEOUT`.
 
 ```bash
 python -m worker

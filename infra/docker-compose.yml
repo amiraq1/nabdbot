@@ -93,6 +93,7 @@ services:
       NABDBOT_OIDC_JWKS_URI: ${NABDBOT_OIDC_JWKS_URI:-https://www.googleapis.com/oauth2/v3/certs}
       NABDBOT_OIDC_AUTHORIZATION_URI: ${NABDBOT_OIDC_AUTHORIZATION_URI:-https://accounts.google.com/o/oauth2/v2/auth}
       NABDBOT_OIDC_TOKEN_URI: ${NABDBOT_OIDC_TOKEN_URI:-https://oauth2.googleapis.com/token}
+      NABDBOT_EGRESS_PROXY_URL: ${NABDBOT_EGRESS_PROXY_URL:-http://egress-proxy-backend:3128}
       NABDBOT_JWT_SECRET: ${NABDBOT_JWT_SECRET:-}
       NABDBOT_JWT_SECRET_FILE: ${NABDBOT_JWT_SECRET_FILE:-}
       NABDBOT_JWT_ISSUER: ${NABDBOT_JWT_ISSUER:-nabdbot-api}
@@ -108,7 +109,7 @@ services:
     networks:
       - db_internal
       - edge_net
-      - egress_net
+      - backend_egress
     expose:
       - "8000"
     read_only: true
@@ -121,6 +122,8 @@ services:
     pids_limit: 256
     depends_on:
       postgres:
+        condition: service_healthy
+      egress-proxy:
         condition: service_healthy
     restart: unless-stopped
 
@@ -138,11 +141,12 @@ services:
       NABDBOT_WORKER_BATCH_SIZE: ${NABDBOT_WORKER_BATCH_SIZE:-25}
       NABDBOT_WORKER_LEASE_SECONDS: ${NABDBOT_WORKER_LEASE_SECONDS:-60}
       NABDBOT_WORKER_CONNECT_TIMEOUT: ${NABDBOT_WORKER_CONNECT_TIMEOUT:-5}
+      NABDBOT_WORKER_EGRESS_PROXY_URL: ${NABDBOT_WORKER_EGRESS_PROXY_URL:-http://egress-proxy-worker:3129}
     volumes:
       - ./secrets/ca.crt:/run/postgres-ca/ca.crt:ro
     networks:
       - db_internal
-      - egress_net
+      - worker_egress
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
@@ -154,6 +158,43 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      egress-proxy:
+        condition: service_healthy
+    restart: unless-stopped
+
+  egress-proxy:
+    build:
+      context: ..
+      dockerfile: infra/docker/Dockerfile.egress
+    image: nabdbot-egress-proxy:local
+    environment:
+      EGRESS_BACKEND_BIND_HOST: 172.29.240.2
+      EGRESS_WORKER_BIND_HOST: 172.29.241.2
+    networks:
+      egress_net: {}
+      backend_egress:
+        ipv4_address: 172.29.240.2
+        aliases:
+          - egress-proxy-backend
+      worker_egress:
+        ipv4_address: 172.29.241.2
+        aliases:
+          - egress-proxy-worker
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=8m
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    pids_limit: 64
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.egress.proxy_server", "--healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     restart: unless-stopped
 
   proxy:
@@ -195,6 +236,18 @@ networks:
     driver: bridge
   egress_net:
     driver: bridge
+  backend_egress:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.240.0/24
+  worker_egress:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.241.0/24
 
 volumes:
   postgres_data:

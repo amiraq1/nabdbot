@@ -1,0 +1,13 @@
+.git
+**/.git
+.env
+**/.env
+infra/secrets
+**/secrets
+android
+**/android
+worker
+**/worker
+**/tests/**
+**/__pycache__/**
+**/*.pyc
