@@ -345,6 +345,50 @@ class InMemoryStore:
                 finished_at=run.finished_at,
             )
 
+    def finish_run(
+        self,
+        *,
+        user_id: str,
+        run_id: str,
+        status: str,
+        event_type: str,
+        payload: dict[str, Any],
+        provider: str | None = None,
+        model: str | None = None,
+        error_code: str | None = None,
+    ) -> RunRecord | None:
+        """Atomically persist a terminal run transition and its event."""
+        now = self._clock()
+        terminal_statuses = {"completed", "failed", "cancelled", "timed_out"}
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is None or run.user_id != user_id:
+                return None
+            if run.status not in terminal_statuses:
+                run.status = status
+                if provider is not None:
+                    run.provider = provider
+                if model is not None:
+                    run.model = model
+                if error_code is not None:
+                    run.error_code = error_code
+                run.finished_at = now
+                event = RunEventRecord(
+                    id=self._next_event_id,
+                    run_id=run_id,
+                    user_id=user_id,
+                    event_type=event_type,
+                    payload=dict(payload),
+                    created_at=now,
+                )
+                self._next_event_id += 1
+                self._run_events.setdefault(run_id, []).append(event)
+            return RunRecord(
+                id=run.id, conversation_id=run.conversation_id, user_id=run.user_id,
+                mode=run.mode, status=run.status, provider=run.provider, model=run.model,
+                error_code=run.error_code, created_at=run.created_at, finished_at=run.finished_at,
+            )
+
     def cancel_run(self, *, user_id: str, run_id: str) -> RunRecord | None:
         now = self._clock()
         with self._lock:

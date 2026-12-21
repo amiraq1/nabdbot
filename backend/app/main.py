@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -61,7 +62,7 @@ _FORBIDDEN_TICKET_QUERY_KEYS = frozenset(
 )
 _PROVIDER_KEY_HEADER = "x-provider-key"
 _MAX_PROVIDER_KEY_LENGTH = 512
-_SSE_POLL_INTERVAL_SECONDS = 0.05
+_SSE_POLL_INTERVAL_SECONDS = 0.5
 
 
 def _extract_provider_key(request: Request) -> str | None:
@@ -213,6 +214,39 @@ def _sanitize_provider_secret(message: str, provider_key: str | None) -> str:
     return message
 
 
+async def _store_call(store: Any, method_name: str, /, *args: Any, **kwargs: Any) -> Any:
+    """Run synchronous repository operations away from the ASGI event loop."""
+    return await asyncio.to_thread(getattr(store, method_name), *args, **kwargs)
+
+
+def _client_ip_for_rate_limit(
+    request: Request,
+    trusted_proxy_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> str:
+    """Trust forwarding headers only when the immediate peer is a configured proxy."""
+    peer = request.client.host if request.client else "unknown"
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if not any(peer_ip in network for network in trusted_proxy_networks):
+        return str(peer_ip)
+    forwarded_values = request.headers.getlist("x-forwarded-for")
+    if not forwarded_values:
+        return str(peer_ip)
+    forwarded: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    try:
+        for value in forwarded_values:
+            for item in value.split(","):
+                forwarded.append(ipaddress.ip_address(item.strip()))
+    except ValueError:
+        return str(peer_ip)
+    for address in reversed(forwarded):
+        if not any(address in network for network in trusted_proxy_networks):
+            return str(address)
+    return str(peer_ip)
+
+
 def _estimate_tokens(messages: list[dict[str, str]]) -> int:
     input_tokens = sum((len(item.get("content", "")) + 3) // 4 for item in messages)
     return max(1, input_tokens + 512)
@@ -230,14 +264,15 @@ def _security_floor_expiry(ttl_seconds: int) -> datetime:
     return datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=ttl_seconds)
 
 
-def _reserve_quota(
+async def _reserve_quota(
     store: Any, *, user_id: str, model: str, messages: list[dict[str, str]]
 ) -> dict[str, Any] | None:
     reserve = getattr(store, "reserve_model_quota", None)
     if reserve is None:
         return None
     estimated_tokens = _estimate_tokens(messages)
-    result = reserve(
+    result = await asyncio.to_thread(
+        reserve,
         user_id=user_id,
         provider="nomask",
         model=model,
@@ -282,16 +317,24 @@ def _settle_quota(
     )
 
 
-def _settle_unstarted_stream_quota(
-    store: Any, *, user_id: str, reservation: dict[str, Any] | None
+async def _settle_run_quota_once(
+    store: Any,
+    *,
+    user_id: str,
+    reservation: dict[str, Any] | None,
+    actual_tokens: int,
+    settlement_state: dict[str, bool],
 ) -> None:
-    try:
-        _settle_quota(
-            store, user_id=user_id, reservation=reservation, actual_tokens=0
-        )
-    except Exception:
-        # If settlement is unavailable, the original reservation stays charged until expiry.
-        pass
+    if reservation is None or settlement_state.get("attempted", False):
+        return
+    settlement_state["attempted"] = True
+    await asyncio.to_thread(
+        _settle_quota,
+        store,
+        user_id=user_id,
+        reservation=reservation,
+        actual_tokens=actual_tokens,
+    )
 
 
 async def _generate_stream_reply(
@@ -306,17 +349,9 @@ async def _generate_stream_reply(
     request_id: str | None,
     provider_key: str | None,
     quota_reservation: dict[str, Any] | None = None,
+    quota_settlement_state: dict[str, bool] | None = None,
 ) -> None:
-    quota_settlement_attempted = False
-
-    def settle_quota_once(actual_tokens: int) -> None:
-        nonlocal quota_settlement_attempted
-        if quota_reservation is None or quota_settlement_attempted:
-            return
-        quota_settlement_attempted = True
-        _settle_quota(
-            store, user_id=user_id, reservation=quota_reservation, actual_tokens=actual_tokens
-        )
+    settlement_state = quota_settlement_state or {"attempted": False}
 
     try:
         result: GatewayResult | None = None
@@ -329,7 +364,9 @@ async def _generate_stream_reply(
                 provider_key=provider_key,
             )
             if result.content:
-                store.append_run_event(
+                await _store_call(
+                    store,
+                    "append_run_event",
                     user_id=user_id,
                     run_id=run_id,
                     event_type="message.delta",
@@ -342,17 +379,17 @@ async def _generate_stream_reply(
                 request_id=request_id,
                 provider_key=provider_key,
             ):
-                if isinstance(item, GatewayStreamDelta):
-                    if item.text:
-                        store.append_run_event(
-                            user_id=user_id,
-                            run_id=run_id,
-                            event_type="message.delta",
-                            payload={"text": item.text},
-                        )
+                if isinstance(item, GatewayStreamDelta) and item.text:
+                    await _store_call(
+                        store,
+                        "append_run_event",
+                        user_id=user_id,
+                        run_id=run_id,
+                        event_type="message.delta",
+                        payload={"text": item.text},
+                    )
                 elif isinstance(item, GatewayResult):
                     result = item
-
         if result is None:
             raise GatewayError(
                 "GATEWAY_INVALID_RESPONSE",
@@ -360,14 +397,20 @@ async def _generate_stream_reply(
                 status_code=502,
                 retryable=False,
             )
-
         if quota_reservation is not None:
             actual_tokens = result.usage.get("total_tokens", 0)
             if isinstance(actual_tokens, bool) or not isinstance(actual_tokens, int):
                 actual_tokens = max(1, (len(result.content) + 3) // 4)
-            settle_quota_once(actual_tokens)
-
-        store.add_message(
+            await _settle_run_quota_once(
+                store,
+                user_id=user_id,
+                reservation=quota_reservation,
+                actual_tokens=actual_tokens,
+                settlement_state=settlement_state,
+            )
+        await _store_call(
+            store,
+            "add_message",
             user_id=user_id,
             conversation_id=conversation_id,
             role="assistant",
@@ -377,17 +420,14 @@ async def _generate_stream_reply(
             provider=result.provider,
             model=result.model,
         )
-        store.update_run(
+        await _store_call(
+            store,
+            "finish_run",
             user_id=user_id,
             run_id=run_id,
             status="completed",
             provider=result.provider,
             model=result.model,
-            finished=True,
-        )
-        store.append_run_event(
-            user_id=user_id,
-            run_id=run_id,
             event_type="run.completed",
             payload={
                 "run_id": run_id,
@@ -397,57 +437,53 @@ async def _generate_stream_reply(
             },
         )
     except asyncio.CancelledError:
-        try:
-            current = store.get_run(user_id=user_id, run_id=run_id)
-            if current is not None and current.status not in _TERMINAL_RUN_STATUSES:
-                settle_quota_once(0)
-                store.update_run(
-                    user_id=user_id, run_id=run_id, status="cancelled",
-                    error_code="RUN_CANCELLED", finished=True
-                )
-                store.append_run_event(
-                    user_id=user_id, run_id=run_id, event_type="run.cancelled",
-                    payload={"run_id": run_id, "status": "cancelled", "code": "RUN_CANCELLED"}
-                )
-        except Exception:
-            # Preserve cancellation semantics even if the database is unavailable while shutting down.
-            pass
         raise
     except GatewayError as exc:
-        message = _sanitize_provider_secret(exc.message, provider_key)
-        settle_quota_once(0)
-        store.update_run(
+        try:
+            await _settle_run_quota_once(
+                store,
+                user_id=user_id,
+                reservation=quota_reservation,
+                actual_tokens=0,
+                settlement_state=settlement_state,
+            )
+        except Exception:
+            logging.getLogger(__name__).exception("Failed to settle quota for run %s", run_id)
+        await _finalize_run(
+            store,
             user_id=user_id,
             run_id=run_id,
             status="failed",
             error_code=exc.code,
-            finished=True,
+            event_type="run.failed",
+            message=_sanitize_provider_secret(exc.message, provider_key),
         )
-        store.append_run_event(
+
+
+async def _finalize_run(
+    store: Any,
+    *,
+    user_id: str,
+    run_id: str,
+    status: str,
+    error_code: str,
+    event_type: str,
+    message: str,
+) -> None:
+    """Best-effort terminal transition so execution errors cannot strand a run."""
+    try:
+        await _store_call(
+            store,
+            "finish_run",
             user_id=user_id,
             run_id=run_id,
-            event_type="run.failed",
-            payload={"run_id": run_id, "code": exc.code, "message": message},
+            status=status,
+            event_type=event_type,
+            error_code=error_code,
+            payload={"run_id": run_id, "status": status, "code": error_code, "message": message},
         )
     except Exception:
-        settle_quota_once(0)
-        store.update_run(
-            user_id=user_id,
-            run_id=run_id,
-            status="failed",
-            error_code="GATEWAY_INTERNAL_ERROR",
-            finished=True,
-        )
-        store.append_run_event(
-            user_id=user_id,
-            run_id=run_id,
-            event_type="run.failed",
-            payload={
-                "run_id": run_id,
-                "code": "GATEWAY_INTERNAL_ERROR",
-                "message": "Streaming reply generation failed.",
-            },
-        )
+        logging.getLogger(__name__).exception("Could not finalize run %s", run_id)
 
 
 class _BodyTooLargeError(Exception):
@@ -474,6 +510,9 @@ class _RequestContextMiddleware:
         self.settings = settings
         self.runtime_limits = runtime_limits
         self.security_floor_store = security_floor_store
+        self.trusted_proxy_networks = tuple(
+            ipaddress.ip_network(cidr) for cidr in settings.trusted_proxy_cidrs
+        )
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -550,7 +589,10 @@ class _RequestContextMiddleware:
                 return
             minimum = self.settings.security_floor_min_version_code or 1
             if isinstance(self.security_floor_store, PostgresStore):
-                minimum = self.security_floor_store.get_security_floor_state()["min_version_code"]
+                floor_state = await _store_call(
+                    self.security_floor_store, "get_security_floor_state"
+                )
+                minimum = floor_state["min_version_code"]
             if version_code is None or version_code < minimum:
                 response = JSONResponse(status_code=426, content={"error": {"code": "APP_VERSION_UPGRADE_REQUIRED", "message": "A newer app version is required."}, "min_version_code": minimum})
                 await response(scope, receive, send)
@@ -573,7 +615,9 @@ class _RequestContextMiddleware:
                 except APIError:
                     pass
             if identity is None:
-                client_host = request.client.host if request.client else "unknown"
+                client_host = _client_ip_for_rate_limit(
+                    request, self.trusted_proxy_networks
+                )
                 identity = f"ip:{client_host}"
             else:
                 identity = f"user:{identity}"
@@ -654,39 +698,53 @@ def create_app(
             app_instance.state.settings, app_instance.state.timings
         )
         admin_store: PostgresStore | None = None
-        if app_instance.state.settings.app_env == "production":
-            app_instance.state.settings.validate_production()
-            app_instance.state.security_floor_signer = load_signer(
-                app_instance.state.settings.security_floor_private_key,
-                app_instance.state.settings.security_floor_key_id,
-                app_instance.state.settings.security_floor_min_version_code,
-                production=True,
-            )
-            if not isinstance(app_instance.state.store, PostgresStore):
-                raise PostgresConfigurationError(
-                    "Production mode requires PostgresStore; in-memory fallback is forbidden"
+        try:
+            if app_instance.state.settings.app_env == "production":
+                app_instance.state.settings.validate_production()
+                app_instance.state.security_floor_signer = load_signer(
+                    app_instance.state.settings.security_floor_private_key,
+                    app_instance.state.settings.security_floor_key_id,
+                    app_instance.state.settings.security_floor_min_version_code,
+                    production=True,
                 )
-            app_instance.state.store.enforce_production_tls()
-            app_instance.state.store.verify_runtime_role()
-            admin_store = PostgresStore.admin_from_settings(app_instance.state.settings)
-            admin_store.enforce_production_tls()
-            valid_until_dt = _security_floor_expiry(app_instance.state.security_floor_ttl_seconds)
-            envelope = admin_store.publish_security_floor(
-                signer=app_instance.state.security_floor_signer,
-                key_id=app_instance.state.settings.security_floor_key_id,
-                min_version_code=app_instance.state.settings.security_floor_min_version_code,
-                valid_until=valid_until_dt,
-            )
-            app_instance.state.security_floor_envelope = envelope
-            app_instance.state.store.get_security_floor_state()
-        else:
-            envelope = app_instance.state.security_floor_memory_store.publish(
-                signer=app_instance.state.security_floor_signer,
-                key_id=app_instance.state.security_floor_key_id,
-                min_version_code=app_instance.state.security_floor_min_version_code,
-                valid_until=_security_floor_expiry(app_instance.state.security_floor_ttl_seconds),
-            )
-            app_instance.state.security_floor_envelope = envelope
+                if not isinstance(app_instance.state.store, PostgresStore):
+                    raise PostgresConfigurationError(
+                        "Production mode requires PostgresStore; in-memory fallback is forbidden"
+                    )
+                app_instance.state.store.enforce_production_tls()
+                await asyncio.to_thread(app_instance.state.store.open)
+                await _store_call(app_instance.state.store, "verify_runtime_role")
+                admin_store = PostgresStore.admin_from_settings(app_instance.state.settings)
+                admin_store.enforce_production_tls()
+                await asyncio.to_thread(admin_store.open)
+                valid_until_dt = _security_floor_expiry(
+                    app_instance.state.security_floor_ttl_seconds
+                )
+                envelope = await asyncio.to_thread(
+                    admin_store.publish_security_floor,
+                    signer=app_instance.state.security_floor_signer,
+                    key_id=app_instance.state.settings.security_floor_key_id,
+                    min_version_code=app_instance.state.settings.security_floor_min_version_code,
+                    valid_until=valid_until_dt,
+                )
+                app_instance.state.security_floor_envelope = envelope
+                await _store_call(app_instance.state.store, "get_security_floor_state")
+            else:
+                envelope = app_instance.state.security_floor_memory_store.publish(
+                    signer=app_instance.state.security_floor_signer,
+                    key_id=app_instance.state.security_floor_key_id,
+                    min_version_code=app_instance.state.security_floor_min_version_code,
+                    valid_until=_security_floor_expiry(
+                        app_instance.state.security_floor_ttl_seconds
+                    ),
+                )
+                app_instance.state.security_floor_envelope = envelope
+        except BaseException:
+            if admin_store is not None:
+                await asyncio.to_thread(admin_store.close)
+            if isinstance(app_instance.state.store, PostgresStore):
+                await asyncio.to_thread(app_instance.state.store.close)
+            raise
 
         async def renew_security_floor() -> None:
             interval_seconds = app_instance.state.timings.security_floor.check_interval_hours * 3600
@@ -721,39 +779,59 @@ def create_app(
         try:
             yield
         finally:
-            renewal_task.cancel()
-            await asyncio.gather(renewal_task, return_exceptions=True)
-            pending = list(app_instance.state.stream_tasks)
-            pending_runs = [
-                (
-                    run_id,
-                    app_instance.state.run_task_users.get(run_id),
-                    run_id in app_instance.state.started_run_tasks,
-                    app_instance.state.run_quota_reservations.get(run_id),
-                )
-                for run_id, task in app_instance.state.run_tasks.items()
-                if task in pending
-            ]
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            for run_id, user_id, started, reservation in pending_runs:
-                if user_id is None:
-                    continue
-                run = app_instance.state.store.get_run(
-                    user_id=user_id, run_id=run_id
-                )
-                if run is not None and run.status == "running":
-                    if not started:
-                        _settle_unstarted_stream_quota(
+            try:
+                renewal_task.cancel()
+                await asyncio.gather(renewal_task, return_exceptions=True)
+                pending = list(app_instance.state.stream_tasks)
+                pending_runs = [
+                    (
+                        run_id,
+                        app_instance.state.run_task_users.get(run_id),
+                        app_instance.state.run_quota_reservations.get(run_id),
+                        app_instance.state.run_quota_settlement_states.get(
+                            run_id, {"attempted": False}
+                        ),
+                    )
+                    for run_id, task in app_instance.state.run_tasks.items()
+                    if task in pending
+                ]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                for run_id, user_id, reservation, settlement_state in pending_runs:
+                    if user_id is None:
+                        continue
+                    try:
+                        await _settle_run_quota_once(
                             app_instance.state.store,
                             user_id=user_id,
                             reservation=reservation,
+                            actual_tokens=0,
+                            settlement_state=settlement_state,
                         )
-                    app_instance.state.store.cancel_run(
-                        user_id=user_id, run_id=run_id
+                    except Exception:
+                        logging.getLogger(__name__).exception(
+                            "Quota settlement failed during shutdown for run %s", run_id
+                        )
+                    run = await _store_call(
+                        app_instance.state.store,
+                        "get_run",
+                        user_id=user_id,
+                        run_id=run_id,
                     )
+                    if run is not None and run.status == "running":
+                        await _store_call(
+                            app_instance.state.store,
+                            "cancel_run",
+                            user_id=user_id,
+                            run_id=run_id,
+                        )
+            finally:
+                if admin_store is not None:
+                    await asyncio.to_thread(admin_store.close)
+                if isinstance(app_instance.state.store, PostgresStore):
+                    await asyncio.to_thread(app_instance.state.store.close)
 
     app = FastAPI(
         title="Nabdbot Backend API",
@@ -770,8 +848,8 @@ def create_app(
     app.state.stream_tasks = set()
     app.state.run_tasks = {}
     app.state.run_task_users = {}
-    app.state.started_run_tasks = set()
     app.state.run_quota_reservations = {}
+    app.state.run_quota_settlement_states = {}
     app.state.security_floor_signer = (
         None if effective_settings.app_env == "production" else Ed25519PrivateKey.generate()
     )
@@ -877,7 +955,7 @@ def create_app(
                 redirect_uri=payload.redirect_uri,
                 code_challenge=payload.code_challenge,
             )
-            expires_at = app.state.store.create_oidc_challenge(
+            expires_at = await _store_call(app.state.store, "create_oidc_challenge",
                 state_hash=state_hash,
                 nonce_hash=nonce_hash,
                 code_challenge=payload.code_challenge,
@@ -909,7 +987,7 @@ def create_app(
             )
         state_hash = hashlib.sha256(payload.state.encode("utf-8")).hexdigest()
         try:
-            challenge = app.state.store.consume_oidc_challenge(state_hash=state_hash)
+            challenge = await _store_call(app.state.store, "consume_oidc_challenge", state_hash=state_hash)
         except OIDCChallengeError as exc:
             raise APIError(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -956,7 +1034,7 @@ def create_app(
                 message="The Google account must have a verified email address.",
             )
         try:
-            session = app.state.store.create_oidc_session(
+            session = await _store_call(app.state.store, "create_oidc_session",
                 provider_subject=claims["sub"],
                 email=claims["email"],
                 display_name=claims.get("name"),
@@ -995,7 +1073,7 @@ def create_app(
     @app.post("/v1/auth/refresh")
     async def refresh_auth(payload: RefreshRequest) -> dict[str, Any]:
         ttl_days = app.state.timings.auth_and_sessions.refresh_token_ttl_days
-        rotated = app.state.store.rotate_refresh_token(
+        rotated = await _store_call(app.state.store, "rotate_refresh_token",
             raw_refresh_token=payload.refresh_token,
             ttl_days=ttl_days,
         )
@@ -1028,7 +1106,7 @@ def create_app(
     @app.post("/v1/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
     async def logout(payload: LogoutRequest) -> Response:
         revoke = getattr(app.state.store, "revoke_refresh_token_session", None)
-        if revoke is None or not revoke(
+        if revoke is None or not await asyncio.to_thread(revoke,
             raw_refresh_token=payload.refresh_token,
             all_sessions=payload.all_sessions,
         ):
@@ -1064,7 +1142,7 @@ def create_app(
     @app.get("/v1/security-floor")
     async def security_floor() -> dict[str, Any]:
         if isinstance(app.state.store, PostgresStore):
-            state = app.state.store.get_security_floor_state()
+            state = await _store_call(app.state.store, "get_security_floor_state", )
             return {key: state[key] for key in (
                 "seq", "min_version_code", "valid_until", "key_id", "payload", "signature"
             )}
@@ -1076,7 +1154,7 @@ def create_app(
         auth: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
         mode = app.state.policy_engine.validate_mode(payload.default_mode)
-        conv = app.state.store.create_conversation(
+        conv = await _store_call(app.state.store, "create_conversation",
             user_id=auth.user_id,
             title=payload.title.strip() or "New Conversation",
             default_mode=mode,
@@ -1094,7 +1172,7 @@ def create_app(
             if limit is None
             else min(limit, limits.max_pagination_limit)
         )
-        items = app.state.store.list_conversations(
+        items = await _store_call(app.state.store, "list_conversations",
             user_id=auth.user_id, limit=effective_limit
         )
         return {
@@ -1110,7 +1188,7 @@ def create_app(
         conversation_id: str,
         auth: AuthContext = Depends(require_auth),
     ) -> Response:
-        deleted = app.state.store.delete_conversation(
+        deleted = await _store_call(app.state.store, "delete_conversation",
             user_id=auth.user_id, conversation_id=conversation_id
         )
         if not deleted:
@@ -1133,7 +1211,7 @@ def create_app(
             if limit is None
             else min(limit, limits.max_pagination_limit)
         )
-        msgs = app.state.store.list_messages(
+        msgs = await _store_call(app.state.store, "list_messages",
             user_id=auth.user_id,
             conversation_id=conversation_id,
             limit=effective_limit,
@@ -1159,7 +1237,7 @@ def create_app(
         request: Request,
         auth: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
-        conv = app.state.store.get_conversation(
+        conv = await _store_call(app.state.store, "get_conversation",
             user_id=auth.user_id, conversation_id=conversation_id
         )
         if conv is None:
@@ -1192,7 +1270,7 @@ def create_app(
         # Enforce mode and requested tools on the server BEFORE touching the gateway.
         app.state.policy_engine.enforce_tools(effective_mode, requested_tools)
 
-        history = app.state.store.list_messages(
+        history = await _store_call(app.state.store, "list_messages",
             user_id=auth.user_id, conversation_id=conversation_id, limit=19
         ) or []
         gateway_messages = [
@@ -1209,19 +1287,19 @@ def create_app(
             )
 
         try:
-            quota_reservation = _reserve_quota(
+            quota_reservation = await _reserve_quota(
                 app.state.store,
                 user_id=auth.user_id,
                 model=app.state.settings.nomask_model,
                 messages=gateway_messages,
             )
 
-            run = app.state.store.create_run(
+            run = await _store_call(app.state.store, "create_run",
                 user_id=auth.user_id, conversation_id=conversation_id, mode=effective_mode
             )
             assert run is not None
 
-            user_msg = app.state.store.add_message(
+            user_msg = await _store_call(app.state.store, "add_message",
                 user_id=auth.user_id,
                 conversation_id=conversation_id,
                 role="user",
@@ -1231,17 +1309,17 @@ def create_app(
             )
             assert user_msg is not None
 
-            running_run = app.state.store.update_run(
+            running_run = await _store_call(app.state.store, "update_run",
                 user_id=auth.user_id, run_id=run.id, status="running"
             )
             assert running_run is not None
-            app.state.store.append_run_event(
+            await _store_call(app.state.store, "append_run_event",
                 user_id=auth.user_id,
                 run_id=run.id,
                 event_type="run.started",
                 payload={"run_id": run.id, "mode": effective_mode, "status": "running"},
             )
-            app.state.store.append_run_event(
+            await _store_call(app.state.store, "append_run_event",
                 user_id=auth.user_id,
                 run_id=run.id,
                 event_type="message.created",
@@ -1252,25 +1330,80 @@ def create_app(
             raise
 
         request_id = getattr(request.state, "request_id", None)
+        quota_settlement_state = {"attempted": False}
+
+        async def settle_run_quota(actual_tokens: int, log_message: str) -> None:
+            try:
+                await _settle_run_quota_once(
+                    app.state.store,
+                    user_id=auth.user_id,
+                    reservation=quota_reservation,
+                    actual_tokens=actual_tokens,
+                    settlement_state=quota_settlement_state,
+                )
+            except Exception:
+                logging.getLogger(__name__).exception(log_message, run.id)
 
         if payload.stream:
             async def run_stream_reply() -> None:
-                app.state.started_run_tasks.add(run.id)
+                timeout_seconds = app.state.timings.agent_run.execution_timeout_seconds
                 try:
-                    await _generate_stream_reply(
-                        store=app.state.store,
-                        gateway=app.state.gateway,
+                    async with asyncio.timeout(timeout_seconds):
+                        await _generate_stream_reply(
+                            store=app.state.store,
+                            gateway=app.state.gateway,
+                            user_id=auth.user_id,
+                            conversation_id=conversation_id,
+                            run_id=run.id,
+                            mode=effective_mode,
+                            gateway_messages=gateway_messages,
+                            request_id=request_id,
+                            provider_key=provider_key,
+                            quota_reservation=quota_reservation,
+                            quota_settlement_state=quota_settlement_state,
+                        )
+                except TimeoutError:
+                    await settle_run_quota(
+                        0, "Quota settlement failed for timed-out run %s"
+                    )
+                    await _finalize_run(
+                        app.state.store,
                         user_id=auth.user_id,
-                        conversation_id=conversation_id,
                         run_id=run.id,
-                        mode=effective_mode,
-                        gateway_messages=gateway_messages,
-                        request_id=request_id,
-                        provider_key=provider_key,
-                        quota_reservation=quota_reservation,
+                        status="timed_out",
+                        error_code="RUN_EXECUTION_TIMEOUT",
+                        event_type="run.timed_out",
+                        message="Run execution exceeded its configured timeout.",
+                    )
+                except asyncio.CancelledError:
+                    await settle_run_quota(
+                        0, "Quota settlement failed for cancelled run %s"
+                    )
+                    await _finalize_run(
+                        app.state.store,
+                        user_id=auth.user_id,
+                        run_id=run.id,
+                        status="cancelled",
+                        error_code="RUN_CANCELLED",
+                        event_type="run.cancelled",
+                        message="Run execution was cancelled.",
+                    )
+                    raise
+                except Exception:
+                    logging.getLogger(__name__).exception("Streaming run %s failed", run.id)
+                    await settle_run_quota(
+                        0, "Quota settlement failed for failed run %s"
+                    )
+                    await _finalize_run(
+                        app.state.store,
+                        user_id=auth.user_id,
+                        run_id=run.id,
+                        status="failed",
+                        error_code="RUN_EXECUTION_ERROR",
+                        event_type="run.failed",
+                        message="Streaming reply generation failed.",
                     )
                 finally:
-                    app.state.started_run_tasks.discard(run.id)
                     await app.state.runtime_limits.release_run_slot(auth.user_id, run_slot)
 
             task = asyncio.create_task(run_stream_reply())
@@ -1279,6 +1412,7 @@ def create_app(
             app.state.run_task_users[run.id] = auth.user_id
             if quota_reservation is not None:
                 app.state.run_quota_reservations[run.id] = quota_reservation
+                app.state.run_quota_settlement_states[run.id] = quota_settlement_state
             task.add_done_callback(app.state.stream_tasks.discard)
 
             def forget_run_task(
@@ -1288,6 +1422,7 @@ def create_app(
                     app.state.run_tasks.pop(run_key, None)
                     app.state.run_task_users.pop(run_key, None)
                     app.state.run_quota_reservations.pop(run_key, None)
+                    app.state.run_quota_settlement_states.pop(run_key, None)
 
             task.add_done_callback(forget_run_task)
             return {
@@ -1296,104 +1431,128 @@ def create_app(
                 "assistant_message": None,
             }
 
+        timeout_seconds = app.state.timings.agent_run.execution_timeout_seconds
         try:
-            result = await app.state.gateway.generate_chat_reply(
-                messages=gateway_messages,
-                mode=effective_mode,
-                request_id=request_id,
-                provider_key=provider_key,
-            )
-        except GatewayError as exc:
-            await app.state.runtime_limits.release_run_slot(auth.user_id, run_slot)
-            try:
-                _settle_quota(
-                    app.state.store,
-                    user_id=auth.user_id,
-                    reservation=quota_reservation,
-                    actual_tokens=0,
+            async with asyncio.timeout(timeout_seconds):
+                result = await app.state.gateway.generate_chat_reply(
+                    messages=gateway_messages,
+                    mode=effective_mode,
+                    request_id=request_id,
+                    provider_key=provider_key,
                 )
-            except Exception:
-                # Keep the reservation if settlement is unavailable; never bypass quota.
-                pass
-            app.state.store.update_run(
+                if quota_reservation is not None:
+                    actual_tokens = result.usage.get("total_tokens", 0)
+                    if isinstance(actual_tokens, bool) or not isinstance(actual_tokens, int):
+                        actual_tokens = max(1, (len(result.content) + 3) // 4)
+                    await settle_run_quota(
+                        actual_tokens, "Quota settlement failed for run %s"
+                    )
+                assistant_msg = await _store_call(
+                    app.state.store,
+                    "add_message",
+                    user_id=auth.user_id,
+                    conversation_id=conversation_id,
+                    role="assistant",
+                    mode=effective_mode,
+                    content=result.content,
+                    run_id=run.id,
+                    provider=result.provider,
+                    model=result.model,
+                )
+                assert assistant_msg is not None
+                await _store_call(
+                    app.state.store,
+                    "append_run_event",
+                    user_id=auth.user_id,
+                    run_id=run.id,
+                    event_type="message.created",
+                    payload={
+                        "message_id": assistant_msg.id,
+                        "role": "assistant",
+                        "provider": result.provider,
+                        "model": result.model,
+                    },
+                )
+                completed_run = await _store_call(
+                    app.state.store,
+                    "finish_run",
+                    user_id=auth.user_id,
+                    run_id=run.id,
+                    status="completed",
+                    provider=result.provider,
+                    model=result.model,
+                    event_type="run.completed",
+                    payload={
+                        "run_id": run.id,
+                        "status": "completed",
+                        "provider": result.provider,
+                        "model": result.model,
+                    },
+                )
+                assert completed_run is not None
+        except GatewayError as exc:
+            await settle_run_quota(0, "Quota settlement failed for failed run %s")
+            await _finalize_run(
+                app.state.store,
                 user_id=auth.user_id,
                 run_id=run.id,
                 status="failed",
                 error_code=exc.code,
-                finished=True,
+                event_type="run.failed",
+                message=_sanitize_provider_secret(exc.message, provider_key),
             )
-            app.state.store.append_run_event(
+            raise
+        except TimeoutError as exc:
+            await settle_run_quota(
+                0, "Quota settlement failed for timed-out run %s"
+            )
+            await _finalize_run(
+                app.state.store,
                 user_id=auth.user_id,
                 run_id=run.id,
-                event_type="run.failed",
-                payload={"run_id": run.id, "error_code": exc.code},
+                status="timed_out",
+                error_code="RUN_EXECUTION_TIMEOUT",
+                event_type="run.timed_out",
+                message="Run execution exceeded its configured timeout.",
+            )
+            raise APIError(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                code="RUN_EXECUTION_TIMEOUT",
+                message="Run execution exceeded its configured timeout.",
+                retryable=True,
+            ) from exc
+        except asyncio.CancelledError:
+            await settle_run_quota(0, "Quota settlement failed for cancelled run %s")
+            await _finalize_run(
+                app.state.store,
+                user_id=auth.user_id,
+                run_id=run.id,
+                status="cancelled",
+                error_code="RUN_CANCELLED",
+                event_type="run.cancelled",
+                message="Run execution was cancelled.",
             )
             raise
-        except BaseException:
+        except Exception as exc:
+            logging.getLogger(__name__).exception("Non-stream run %s failed", run.id)
+            await settle_run_quota(0, "Quota settlement failed for failed run %s")
+            await _finalize_run(
+                app.state.store,
+                user_id=auth.user_id,
+                run_id=run.id,
+                status="failed",
+                error_code="RUN_EXECUTION_ERROR",
+                event_type="run.failed",
+                message="Run execution failed while persisting its result.",
+            )
+            raise APIError(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                code="RUN_EXECUTION_ERROR",
+                message="Run execution failed.",
+                retryable=True,
+            ) from exc
+        finally:
             await app.state.runtime_limits.release_run_slot(auth.user_id, run_slot)
-            raise
-
-        await app.state.runtime_limits.release_run_slot(auth.user_id, run_slot)
-
-        if quota_reservation is not None:
-            actual_tokens = result.usage.get("total_tokens", 0)
-            if isinstance(actual_tokens, bool) or not isinstance(actual_tokens, int):
-                actual_tokens = max(1, (len(result.content) + 3) // 4)
-            try:
-                _settle_quota(
-                    app.state.store,
-                    user_id=auth.user_id,
-                    reservation=quota_reservation,
-                    actual_tokens=actual_tokens,
-                )
-            except Exception:
-                # The original reservation remains charged until its quota window expires.
-                pass
-
-        assistant_msg = app.state.store.add_message(
-            user_id=auth.user_id,
-            conversation_id=conversation_id,
-            role="assistant",
-            mode=effective_mode,
-            content=result.content,
-            run_id=run.id,
-            provider=result.provider,
-            model=result.model,
-        )
-        assert assistant_msg is not None
-
-        completed_run = app.state.store.update_run(
-            user_id=auth.user_id,
-            run_id=run.id,
-            status="completed",
-            provider=result.provider,
-            model=result.model,
-            finished=True,
-        )
-        assert completed_run is not None
-
-        app.state.store.append_run_event(
-            user_id=auth.user_id,
-            run_id=run.id,
-            event_type="message.created",
-            payload={
-                "message_id": assistant_msg.id,
-                "role": "assistant",
-                "provider": result.provider,
-                "model": result.model,
-            },
-        )
-        app.state.store.append_run_event(
-            user_id=auth.user_id,
-            run_id=run.id,
-            event_type="run.completed",
-            payload={
-                "run_id": run.id,
-                "status": "completed",
-                "provider": result.provider,
-                "model": result.model,
-            },
-        )
 
         return {
             "run": _serialize_run(completed_run),
@@ -1408,7 +1567,7 @@ def create_app(
         auth: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
         _ = payload
-        current = app.state.store.get_run(user_id=auth.user_id, run_id=run_id)
+        current = await _store_call(app.state.store, "get_run", user_id=auth.user_id, run_id=run_id)
         if current is None:
             raise APIError(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -1416,22 +1575,26 @@ def create_app(
                 message="Run not found.",
         )
         task = app.state.run_tasks.get(run_id)
-        task_was_unstarted = (
-            task is not None
-            and not task.done()
-            and run_id not in app.state.started_run_tasks
-        )
         reservation = app.state.run_quota_reservations.get(run_id)
+        settlement_state = app.state.run_quota_settlement_states.get(
+            run_id, {"attempted": False}
+        )
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        if task_was_unstarted:
-            _settle_unstarted_stream_quota(
+        try:
+            await _settle_run_quota_once(
                 app.state.store,
                 user_id=auth.user_id,
                 reservation=reservation,
+                actual_tokens=0,
+                settlement_state=settlement_state,
             )
-        cancelled = app.state.store.cancel_run(user_id=auth.user_id, run_id=run_id)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Quota settlement failed for cancelled run %s", run_id
+            )
+        cancelled = await _store_call(app.state.store, "cancel_run", user_id=auth.user_id, run_id=run_id)
         if cancelled is None:
             raise APIError(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -1447,7 +1610,7 @@ def create_app(
         auth: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
         ttl = app.state.timings.sse.ticket_ttl_seconds
-        issued = app.state.store.issue_sse_ticket(
+        issued = await _store_call(app.state.store, "issue_sse_ticket",
             user_id=auth.user_id, run_id=run_id, ttl_seconds=ttl,
             session_id=auth.session_id,
         )
@@ -1471,7 +1634,7 @@ def create_app(
         run_id: str,
         auth: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
-        run = app.state.store.get_run(user_id=auth.user_id, run_id=run_id)
+        run = await _store_call(app.state.store, "get_run", user_id=auth.user_id, run_id=run_id)
         if run is None:
             raise APIError(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -1502,7 +1665,7 @@ def create_app(
         optional_auth: AuthContext | None = None
         if request.headers.get("authorization"):
             optional_auth = authenticate_request(request, app.state.settings)
-            if optional_auth.session_id is not None and not app.state.store.is_session_active(
+            if optional_auth.session_id is not None and not await _store_call(app.state.store, "is_session_active",
                 user_id=optional_auth.user_id, session_id=optional_auth.session_id
             ):
                 raise APIError(
@@ -1524,7 +1687,7 @@ def create_app(
                 ) from exc
 
         try:
-            ticket = app.state.store.consume_sse_ticket(
+            ticket = await _store_call(app.state.store, "consume_sse_ticket",
                 raw_ticket=raw_ticket.strip(), run_id=run_id
             )
         except SSETicketError as exc:
@@ -1561,11 +1724,11 @@ def create_app(
             last_heartbeat = started
 
             while True:
-                if ticket.session_id is not None and not app.state.store.is_session_active(
+                if ticket.session_id is not None and not await _store_call(app.state.store, "is_session_active",
                     user_id=ticket.user_id, session_id=ticket.session_id
                 ):
                     break
-                events = app.state.store.list_run_events(
+                events = await _store_call(app.state.store, "list_run_events",
                     user_id=ticket.user_id,
                     run_id=run_id,
                     after_event_id=last_event_id,
@@ -1587,12 +1750,12 @@ def create_app(
                 if events:
                     last_heartbeat = time.monotonic()
 
-                run = app.state.store.get_run(
+                run = await _store_call(app.state.store, "get_run",
                     user_id=ticket.user_id, run_id=run_id
                 )
                 if run is None or run.status in _TERMINAL_RUN_STATUSES:
                     while True:
-                        remaining = app.state.store.list_run_events(
+                        remaining = await _store_call(app.state.store, "list_run_events",
                             user_id=ticket.user_id,
                             run_id=run_id,
                             after_event_id=last_event_id,
@@ -1665,7 +1828,7 @@ def create_app(
         limit: int = Query(default=50, ge=1, le=100),
         auth: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
-        items = app.state.store.list_approvals(
+        items = await _store_call(app.state.store, "list_approvals",
             user_id=auth.user_id, status=status_filter, limit=limit
         )
         return {"items": items}
@@ -1684,7 +1847,7 @@ def create_app(
                 message="Approval execution is unavailable in this runtime.",
                 retryable=True,
             )
-        result = decide(
+        result = await asyncio.to_thread(decide,
             user_id=auth.user_id,
             approval_id=str(approval_id),
             decision=payload.decision,
@@ -1724,7 +1887,7 @@ def create_app(
         limit: int = Query(default=100, ge=1, le=100),
         auth: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
-        items = app.state.store.list_memories(user_id=auth.user_id, limit=limit)
+        items = await _store_call(app.state.store, "list_memories", user_id=auth.user_id, limit=limit)
         return {
             "items": [
                 {
@@ -1745,7 +1908,7 @@ def create_app(
         memory_id: uuid.UUID,
         auth: AuthContext = Depends(require_auth),
     ) -> Response:
-        if not app.state.store.delete_memory(user_id=auth.user_id, memory_id=str(memory_id)):
+        if not await _store_call(app.state.store, "delete_memory", user_id=auth.user_id, memory_id=str(memory_id)):
             raise APIError(
                 status_code=status.HTTP_404_NOT_FOUND,
                 code="MEMORY_NOT_FOUND",
@@ -1772,7 +1935,7 @@ def create_app(
                 message="Account deletion is unavailable in this runtime.",
                 retryable=True,
             )
-        result = delete_account_fn(user_id=auth.user_id)
+        result = await asyncio.to_thread(delete_account_fn, user_id=auth.user_id)
         return {"status": result["status"], "deleted_at": _iso(result["deleted_at"])}
 
     return app

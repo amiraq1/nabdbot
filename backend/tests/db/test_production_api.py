@@ -679,6 +679,10 @@ def test_postgres_http_tenant_isolation_sse_retry_and_cancellation(pg_api: ApiCo
     )
     assert message_response.status_code == 201, message_response.text
     streaming_run_id = message_response.json()["run"]["id"]
+    stream_deadline = time.monotonic() + 2
+    while not ctx.gateway.stream_started.is_set() and time.monotonic() < stream_deadline:
+        time.sleep(0.01)
+    assert ctx.gateway.stream_started.is_set(), "stream did not reach the gateway before cancellation"
     stream_ticket = ctx.client.post(
         f"/v1/runs/{streaming_run_id}/sse-ticket", headers=ctx.headers(user_a)
     )
@@ -690,6 +694,21 @@ def test_postgres_http_tenant_isolation_sse_retry_and_cancellation(pg_api: ApiCo
     )
     assert cancelled.status_code == 200, cancelled.text
     assert cancelled.json() == {"run_id": streaming_run_id, "status": "cancelled"}
+    with psycopg.connect(os.environ["NABDBOT_TEST_APP_DSN"]) as conn:
+        with conn.transaction():
+            conn.execute("SET LOCAL ROLE nabdbot_app")
+            conn.execute(
+                "SELECT set_config('app.current_user_id', %s, true)",
+                (user_a["user_id"],),
+            )
+            quota_rows = conn.execute(
+                """
+                SELECT window_kind, tokens_used FROM public.usage_quotas
+                WHERE user_id = %s AND provider = 'nomask' AND model = 'solar-mini-4-5'
+                """,
+                (user_a["user_id"],),
+            ).fetchall()
+    assert {row[0]: row[1] for row in quota_rows} == {"minute": 0, "day": 0}
     after_cancel = ctx.client.get(
         f"/v1/runs/{streaming_run_id}/events",
         headers={"X-SSE-Ticket": stream_ticket.json()["ticket"]},
@@ -977,6 +996,47 @@ def test_postgres_api_quota_reservation_settlement_and_limit_boundary(pg_api: Ap
         "minute": (50, 1),
         "day": (50, 1),
     }
+
+
+def test_postgres_finish_run_rolls_back_status_when_terminal_event_fails(
+    pg_api: ApiContext,
+) -> None:
+    ctx = pg_api
+    user = ctx.create_user("finish-atomic")
+    conversation = _create_conversation(ctx, user)
+    run = ctx.store.create_run(
+        user_id=user["user_id"], conversation_id=conversation["id"], mode="discussion"
+    )
+    assert run is not None
+    assert ctx.store.update_run(
+        user_id=user["user_id"], run_id=run.id, status="running"
+    ) is not None
+
+    with pytest.raises(TypeError, match="JSON serializable"):
+        ctx.store.finish_run(
+            user_id=user["user_id"],
+            run_id=run.id,
+            status="completed",
+            event_type="run.completed",
+            payload={"invalid": object()},
+        )
+
+    current = ctx.store.get_run(user_id=user["user_id"], run_id=run.id)
+    assert current is not None and current.status == "running"
+    events = ctx.store.list_run_events(user_id=user["user_id"], run_id=run.id)
+    assert events == []
+
+    completed = ctx.store.finish_run(
+        user_id=user["user_id"],
+        run_id=run.id,
+        status="completed",
+        event_type="run.completed",
+        payload={"run_id": run.id, "status": "completed"},
+    )
+    assert completed is not None and completed.status == "completed"
+    events = ctx.store.list_run_events(user_id=user["user_id"], run_id=run.id)
+    assert events is not None
+    assert [event.event_type for event in events] == ["run.completed"]
 
 
 def test_postgres_api_shutdown_finalizes_unstarted_stream_task(pg_api: ApiContext) -> None:
@@ -1307,3 +1367,111 @@ def test_postgres_account_deletion_rolls_back_all_changes_on_tombstone_failure(
     assert ctx.client.post(
         "/v1/auth/refresh", json={"refresh_token": user["refresh_token"]}
     ).status_code == 200
+
+
+def test_pooled_connection_reuse_resets_tenant_context_between_transactions() -> None:
+    store = PostgresStore(_dsn("NABDBOT_TEST_APP_DSN"), pool_min_size=1, pool_max_size=1)
+    user_a = str(uuid.uuid4())
+    user_b = str(uuid.uuid4())
+    store.open()
+    try:
+        observations: list[tuple[int, str, str, str]] = []
+        for user_id in (user_a, user_b):
+            with store._transaction(user_id=user_id) as conn:
+                row = conn.execute(
+                    "SELECT pg_backend_pid(), session_user, current_user, "
+                    "current_setting('app.current_user_id', true)"
+                ).fetchone()
+                observations.append((int(row[0]), row[1], row[2], row[3]))
+        assert observations[0][0] == observations[1][0]
+        assert observations[0][2] == observations[1][2] == "nabdbot_app"
+        assert observations[0][3] == user_a
+        assert observations[1][3] == user_b
+
+        with store._transaction() as conn:
+            reset = conn.execute(
+                "SELECT pg_backend_pid(), session_user, current_user, "
+                "current_setting('app.current_user_id', true)"
+            ).fetchone()
+        assert int(reset[0]) == observations[0][0]
+        assert reset[1] == "nabdbot_test_app"
+        assert reset[2] == "nabdbot_app"
+        assert reset[3] in (None, "")
+        assert store._pool is not None and store._pool.max_size == 1
+    finally:
+        store.close()
+
+
+def test_concurrent_sse_database_wait_does_not_block_health_or_api(
+    pg_api: ApiContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = pg_api.create_user("pool-sse")
+    conversation = _create_conversation(pg_api, user)
+    run = pg_api.store.create_run(
+        user_id=user["user_id"], conversation_id=conversation["id"], mode="discussion"
+    )
+    assert run is not None
+    pg_api.store.update_run(user_id=user["user_id"], run_id=run.id, status="running")
+    pg_api.store.append_run_event(
+        user_id=user["user_id"],
+        run_id=run.id,
+        event_type="run.started",
+        payload={"run_id": run.id, "status": "running"},
+    )
+    tickets = [
+        pg_api.store.issue_sse_ticket(
+            user_id=user["user_id"], run_id=run.id, session_id=user["session_id"]
+        )[0]
+        for _ in range(3)
+    ]
+    original_list_events = pg_api.store.list_run_events
+    database_wait_started = threading.Event()
+
+    def blocked_list_events(*, user_id: str, run_id: str, after_event_id: int | None = None):
+        database_wait_started.set()
+        time.sleep(0.6)
+        return original_list_events(
+            user_id=user_id, run_id=run_id, after_event_id=after_event_id
+        )
+
+    monkeypatch.setattr(pg_api.store, "list_run_events", blocked_list_events)
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        stream_requests = [
+            executor.submit(
+                pg_api.client.get,
+                f"/v1/runs/{run.id}/events",
+                headers={"X-SSE-Ticket": ticket},
+            )
+            for ticket in tickets
+        ]
+        assert database_wait_started.wait(timeout=2)
+        try:
+            start = time.perf_counter()
+            health = pg_api.client.get("/healthz")
+            health_elapsed = time.perf_counter() - start
+            start = time.perf_counter()
+            conversations = pg_api.client.get(
+                "/v1/conversations", headers=pg_api.headers(user)
+            )
+            api_elapsed = time.perf_counter() - start
+            print(
+                "Concurrent SSE benchmark (3 streams): "
+                f"health={health_elapsed:.4f}s, api={api_elapsed:.4f}s"
+            )
+            assert health.status_code == 200
+            assert health_elapsed < 0.5
+            assert conversations.status_code == 200, conversations.text
+            assert api_elapsed < 0.5
+        finally:
+            pg_api.store.update_run(
+                user_id=user["user_id"], run_id=run.id, status="completed", finished=True
+            )
+            pg_api.store.append_run_event(
+                user_id=user["user_id"],
+                run_id=run.id,
+                event_type="run.completed",
+                payload={"run_id": run.id, "status": "completed"},
+            )
+        responses = [stream_request.result(timeout=5) for stream_request in stream_requests]
+    assert all(response.status_code == 200 for response in responses)
+    assert all("event: run.completed" in response.text for response in responses)
