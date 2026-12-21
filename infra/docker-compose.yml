@@ -1,0 +1,203 @@
+name: nabdbot
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nabdbot}
+      POSTGRES_USER: ${POSTGRES_BOOTSTRAP_USER:-nabdbot_bootstrap}
+      POSTGRES_PASSWORD: ${POSTGRES_BOOTSTRAP_PASSWORD:?Set POSTGRES_BOOTSTRAP_PASSWORD in infra/.env}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        install -d -o postgres -g postgres -m 0700 /var/lib/postgresql/certs
+        install -o postgres -g postgres -m 0600 /run/postgres-tls/server.key /var/lib/postgresql/certs/server.key
+        install -o postgres -g postgres -m 0644 /run/postgres-tls/server.crt /var/lib/postgresql/certs/server.crt
+        install -o postgres -g postgres -m 0644 /run/postgres-ca/ca.crt /var/lib/postgresql/certs/ca.crt
+        exec /usr/local/bin/docker-entrypoint.sh postgres \
+          -c config_file=/etc/postgresql/postgresql.conf
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - postgres_certs:/var/lib/postgresql/certs
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./secrets/server.crt:/run/postgres-tls/server.crt:ro
+      - ./secrets/server.key:/run/postgres-tls/server.key:ro
+      - ./secrets/ca.crt:/run/postgres-ca/ca.crt:ro
+    networks:
+      - db_internal
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+      - /run/postgresql:rw,noexec,nosuid,size=8m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  migrate:
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    profiles: ["ops"]
+    user: "70:70"
+    entrypoint: ["/bin/sh", "/scripts/apply_migrations.sh"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nabdbot}
+      POSTGRES_BOOTSTRAP_USER: ${POSTGRES_BOOTSTRAP_USER:-nabdbot_bootstrap}
+      POSTGRES_BOOTSTRAP_PASSWORD: ${POSTGRES_BOOTSTRAP_PASSWORD:?Set POSTGRES_BOOTSTRAP_PASSWORD in infra/.env}
+      NABDBOT_APP_DB_PASSWORD: ${NABDBOT_APP_DB_PASSWORD:?Set NABDBOT_APP_DB_PASSWORD in infra/.env}
+      NABDBOT_ADMIN_DB_PASSWORD: ${NABDBOT_ADMIN_DB_PASSWORD:?Set NABDBOT_ADMIN_DB_PASSWORD in infra/.env}
+      NABDBOT_WORKER_DB_PASSWORD: ${NABDBOT_WORKER_DB_PASSWORD:?Set NABDBOT_WORKER_DB_PASSWORD in infra/.env}
+      MIGRATION_DATABASE_URL: postgresql://${POSTGRES_BOOTSTRAP_USER:-nabdbot_bootstrap}@postgres:5432/${POSTGRES_DB:-nabdbot}?sslmode=verify-full&sslrootcert=/run/postgres-ca/ca.crt
+      MIGRATIONS_DIR: /migrations
+      PROVISION_SQL: /scripts/provision_runtime_roles.sql
+    volumes:
+      - ./scripts/apply_migrations.sh:/scripts/apply_migrations.sh:ro
+      - ./scripts/provision_runtime_roles.sql:/scripts/provision_runtime_roles.sql:ro
+      - ../backend/db/migrations:/migrations:ro
+      - ./secrets/ca.crt:/run/postgres-ca/ca.crt:ro
+    networks:
+      - db_internal
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=8m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  backend:
+    build:
+      context: ..
+      dockerfile: infra/docker/Dockerfile.backend
+    image: nabdbot-backend:local
+    environment:
+      NABDBOT_ENV: ${NABDBOT_ENV:-production}
+      NABDBOT_DATABASE_URL: ${NABDBOT_DATABASE_URL:-}
+      NABDBOT_DATABASE_URL_FILE: ${NABDBOT_DATABASE_URL_FILE:-}
+      NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL: ${NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL:-}
+      NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL_FILE: ${NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL_FILE:-}
+      NOMASK_API_KEY: ${NOMASK_API_KEY:-}
+      NOMASK_API_KEY_FILE: ${NOMASK_API_KEY_FILE:-}
+      NOMASK_MODEL: ${NOMASK_MODEL:-solar-mini-4-5}
+      NOMASK_BASE_URL: ${NOMASK_BASE_URL:-https://api.nomask.ai/v1}
+      NABDBOT_OIDC_CLIENT_ID: ${NABDBOT_OIDC_CLIENT_ID:-}
+      NABDBOT_OIDC_CLIENT_ID_FILE: ${NABDBOT_OIDC_CLIENT_ID_FILE:-}
+      NABDBOT_OIDC_CLIENT_SECRET: ${NABDBOT_OIDC_CLIENT_SECRET:-}
+      NABDBOT_OIDC_CLIENT_SECRET_FILE: ${NABDBOT_OIDC_CLIENT_SECRET_FILE:-}
+      NABDBOT_OIDC_REDIRECT_URIS: ${NABDBOT_OIDC_REDIRECT_URIS:?Set NABDBOT_OIDC_REDIRECT_URIS in infra/.env}
+      NABDBOT_OIDC_ISSUER: ${NABDBOT_OIDC_ISSUER:-https://accounts.google.com}
+      NABDBOT_OIDC_JWKS_URI: ${NABDBOT_OIDC_JWKS_URI:-https://www.googleapis.com/oauth2/v3/certs}
+      NABDBOT_OIDC_AUTHORIZATION_URI: ${NABDBOT_OIDC_AUTHORIZATION_URI:-https://accounts.google.com/o/oauth2/v2/auth}
+      NABDBOT_OIDC_TOKEN_URI: ${NABDBOT_OIDC_TOKEN_URI:-https://oauth2.googleapis.com/token}
+      NABDBOT_JWT_SECRET: ${NABDBOT_JWT_SECRET:-}
+      NABDBOT_JWT_SECRET_FILE: ${NABDBOT_JWT_SECRET_FILE:-}
+      NABDBOT_JWT_ISSUER: ${NABDBOT_JWT_ISSUER:-nabdbot-api}
+      NABDBOT_JWT_AUDIENCE: ${NABDBOT_JWT_AUDIENCE:-nabdbot-client}
+      NABDBOT_SECURITY_FLOOR_PRIVATE_KEY: ${NABDBOT_SECURITY_FLOOR_PRIVATE_KEY:-}
+      NABDBOT_SECURITY_FLOOR_PRIVATE_KEY_FILE: ${NABDBOT_SECURITY_FLOOR_PRIVATE_KEY_FILE:-}
+      NABDBOT_SECURITY_FLOOR_KEY_ID: ${NABDBOT_SECURITY_FLOOR_KEY_ID:?Set NABDBOT_SECURITY_FLOOR_KEY_ID in infra/.env}
+      NABDBOT_SECURITY_FLOOR_MIN_VERSION_CODE: ${NABDBOT_SECURITY_FLOOR_MIN_VERSION_CODE:?Set NABDBOT_SECURITY_FLOOR_MIN_VERSION_CODE in infra/.env}
+      NABDBOT_SECURITY_FLOOR_TTL_SECONDS: ${NABDBOT_SECURITY_FLOOR_TTL_SECONDS:-86400}
+      NABDBOT_TIMINGS_PATH: /srv/nabdbot/config/timings.json
+    volumes:
+      - ./secrets/ca.crt:/run/postgres-ca/ca.crt:ro
+    networks:
+      - db_internal
+      - edge_net
+      - egress_net
+    expose:
+      - "8000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    pids_limit: 256
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ..
+      dockerfile: infra/docker/Dockerfile.worker
+    image: nabdbot-worker:local
+    environment:
+      NABDBOT_ENV: ${NABDBOT_ENV:-production}
+      NABDBOT_WORKER_DATABASE_URL: ${NABDBOT_WORKER_DATABASE_URL:-}
+      NABDBOT_WORKER_DATABASE_URL_FILE: ${NABDBOT_WORKER_DATABASE_URL_FILE:-}
+      NABDBOT_WORKER_ID: ${NABDBOT_WORKER_ID:-compose-worker-1}
+      NABDBOT_WORKER_POLL_SECONDS: ${NABDBOT_WORKER_POLL_SECONDS:-1.0}
+      NABDBOT_WORKER_BATCH_SIZE: ${NABDBOT_WORKER_BATCH_SIZE:-25}
+      NABDBOT_WORKER_LEASE_SECONDS: ${NABDBOT_WORKER_LEASE_SECONDS:-60}
+      NABDBOT_WORKER_CONNECT_TIMEOUT: ${NABDBOT_WORKER_CONNECT_TIMEOUT:-5}
+    volumes:
+      - ./secrets/ca.crt:/run/postgres-ca/ca.crt:ro
+    networks:
+      - db_internal
+      - egress_net
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    pids_limit: 128
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  proxy:
+    image: caddy:2@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?Set PUBLIC_HOST in infra/.env}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL in infra/.env}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./proxy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - edge_net
+      - public_net
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop: ["ALL"]
+    cap_add: ["NET_BIND_SERVICE"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  db_internal:
+    driver: bridge
+    internal: true
+  edge_net:
+    driver: bridge
+    internal: true
+  public_net:
+    driver: bridge
+  egress_net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  postgres_certs:
+  caddy_data:
+  caddy_config:

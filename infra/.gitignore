@@ -1,0 +1,6 @@
+# Local-only environment, certificates, generated secrets, and backup artifacts.
+.env
+secrets/
+backups/
+*.dump
+*.sql.gz

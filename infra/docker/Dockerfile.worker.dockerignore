@@ -1,0 +1,30 @@
+# Default-deny root context; re-include only worker runtime inputs below.
+**
+!backend/
+!backend/requirements.txt
+!backend/app/
+!backend/app/__init__.py
+!backend/app/egress/
+!backend/app/egress/**
+!worker/
+!worker/__init__.py
+!worker/__main__.py
+!worker/action_hash.py
+!worker/config.py
+!worker/runtime.py
+!worker/store.py
+!worker/web_fetch.py
+!infra/
+!infra/scripts/
+!infra/scripts/secret_env.py
+
+# Explicitly exclude all local credentials and unrelated application sources.
+.env
+**/.env
+infra/secrets/**
+android/**
+backend/app/core/**
+backend/app/modules/**
+**/tests/**
+**/__pycache__/**
+**/*.py[cod]

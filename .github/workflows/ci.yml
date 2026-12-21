@@ -19,10 +19,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
@@ -39,33 +39,33 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Install Ruff
-        run: python -m pip install --no-cache-dir "ruff>=0.9,<1"
+        run: python -m pip install --no-cache-dir "ruff==0.17.8"
 
-      - name: Check backend and worker Python sources
-        run: ruff check backend worker
+      - name: Check backend, worker, and infra Python sources
+        run: ruff check backend worker infra
 
   timings-contract:
     name: Validate config/timings.json against schema
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Install jsonschema validator
-        run: python -m pip install --no-cache-dir "jsonschema>=4.23,<5"
+        run: python -m pip install --no-cache-dir "jsonschema==4.26.0"
 
       - name: Validate timings.json against timings.schema.json
         run: |
@@ -110,12 +110,54 @@ jobs:
           print("config/timings.json passed strict schema and invariant validation.")
           PY
 
+  infra-validation:
+    name: Infrastructure Policy, Shell Syntax & Compose Config
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned infrastructure test dependencies
+        run: python -m pip install --no-cache-dir "pytest==8.4.2" "PyYAML==6.0.4"
+
+      - name: Run infrastructure policy tests (no skips allowed)
+        run: python -m pytest -v -W error infra/tests/test_infra_policy.py
+
+      - name: Check all infrastructure shell scripts
+        run: bash -n infra/scripts/*.sh
+
+      - name: Validate Compose configuration
+        run: docker compose --env-file infra/.env.example -f infra/docker-compose.yml config --quiet
+
+  infra-container-smoke:
+    name: Build Images, Apply Migrations Twice & TLS Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime dependencies for smoke validation
+        run: python -m pip install --no-cache-dir -r backend/requirements.txt
+
+      - name: Build and run the local-only Compose smoke test
+        run: bash infra/scripts/ci_smoke_test.sh
+
   gitleaks:
     name: Secrets Scan (Gitleaks)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout full Git history
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -133,10 +175,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -158,11 +200,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Run Trivy fs (fail on CRITICAL or secret)
-        uses: aquasecurity/trivy-action@v0.36.0
+      - name: Run Trivy fs and secrets scan (incident-cleared pinned release)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
         with:
+          version: "v0.69.3"
           scan-type: "fs"
           scan-ref: "."
           scanners: "vuln,misconfig,secret"
@@ -171,12 +214,45 @@ jobs:
           format: "table"
 
       - name: Run Trivy secret check (fail on any secret severity)
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
         with:
+          version: "v0.69.3"
           scan-type: "fs"
           scan-ref: "."
           scanners: "secret"
           severity: "CRITICAL,HIGH,MEDIUM,LOW"
+          exit-code: "1"
+          format: "table"
+
+  trivy-images:
+    name: Backend & Worker Image Scan (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build backend and worker images for scanning
+        run: docker compose --env-file infra/.env.example -f infra/docker-compose.yml build backend worker
+
+      - name: Run Trivy scan for backend image
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          version: "v0.69.3"
+          scan-type: "image"
+          image-ref: "nabdbot-backend:local"
+          scanners: "vuln,secret"
+          severity: "CRITICAL"
+          exit-code: "1"
+          format: "table"
+
+      - name: Run Trivy scan for worker image
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          version: "v0.69.3"
+          scan-type: "image"
+          image-ref: "nabdbot-worker:local"
+          scanners: "vuln,secret"
+          severity: "CRITICAL"
           exit-code: "1"
           format: "table"
 
@@ -199,10 +275,10 @@ jobs:
           --health-retries=12
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4 # TODO pin SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5 # TODO pin SHA
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -241,7 +317,7 @@ jobs:
           CREATE USER nabdbot_test_app    WITH LOGIN PASSWORD '${APP_PASS}'    NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT IN ROLE nabdbot_app;
           CREATE USER nabdbot_test_worker WITH LOGIN PASSWORD '${WORKER_PASS}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT IN ROLE nabdbot_worker;
           CREATE USER nabdbot_test_audit  WITH LOGIN PASSWORD '${AUDIT_PASS}'  NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT IN ROLE nabdbot_audit;
-          CREATE USER nabdbot_test_admin  WITH LOGIN PASSWORD '${ADMIN_PASS}'  NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT IN ROLE nabdbot_admin;
+          CREATE USER nabdbot_test_admin  WITH LOGIN PASSWORD '${ADMIN_PASS}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS INHERIT IN ROLE nabdbot_admin;
           COMMIT;
           SQL
 
@@ -259,10 +335,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -317,10 +393,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -338,10 +414,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
