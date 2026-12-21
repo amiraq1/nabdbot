@@ -286,6 +286,10 @@ def test_operational_scripts_are_present_and_smoke_runner_runs_migrations_twice(
     assert "worker_stability_start" in smoke
     assert '[ "$worker_stability_duration" -lt 60 ]' in smoke
     assert "docker inspect" in smoke
+    egress_probe = (ROOT / "infra" / "scripts" / "ci_egress_runtime_probe.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'client.fetch(allowed_url, method="HEAD")' in egress_probe
 
 
 def test_worker_set_privilege_migration_preserves_membership_and_execute_grants() -> None:

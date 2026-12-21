@@ -127,10 +127,10 @@ def main() -> None:
     _assert_wrong_listener_unreachable(wrong_host, wrong_port)
 
     with SafeEgressClient(proxy_url=proxy_url) as client:
-        response = client.fetch(allowed_url)
+        response = client.fetch(allowed_url, method="HEAD")
         if response.status_code < 200 or response.status_code >= 400:
             raise AssertionError(f"allowed proxied HTTPS returned HTTP {response.status_code}")
-        print(f"OBSERVED allowed_proxy_https=success status={response.status_code}")
+        print(f"OBSERVED allowed_proxy_https=success method=HEAD status={response.status_code}")
 
         try:
             client.fetch(forbidden_url)
