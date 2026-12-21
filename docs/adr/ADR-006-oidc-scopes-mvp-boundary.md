@@ -4,7 +4,7 @@
 **معتمد للتخطيط**
 
 ## السياق
-يستخدم Nabdbot مصادقة Google OIDC + PKCE لتحديد هوية المستخدم. طلب نطاقات Google الحساسة أو المقيدة (مثل Gmail وCalendar) في الإطلاق الأول (MVP — P0) يفرض مراجعة Google OAuth وتقييم أمني خارجي (CASA)، مما قد يقيّد التطبيق عند حد 100 مستخدم في وضع Testing أو يؤخر الإطلاق شهوراً.
+يستخدم Nabdbot في MVP تسجيل دخول Google عبر Android Credential Manager واستقبال Google ID Token يتحقق منه الخادم مباشرة. يقتصر طلب الهوية على `openid email profile`؛ طلب نطاقات Google الحساسة أو المقيدة (مثل Gmail وCalendar) في الإطلاق الأول يفرض مراجعة Google OAuth وتقييماً أمنياً خارجياً (CASA)، مما قد يقيّد التطبيق عند حد 100 مستخدم في وضع Testing أو يؤخر الإطلاق شهوراً. مسار ID-token لا يستخدم authorization-code redirect أو PKCE.
 
 ## القرار
 حصر نطاق الإطلاق الأول (MVP — P0) في **نطاقات OIDC الأساسية (`openid email profile`)** فقط، وتأجيل نطاقات Gmail وCalendar الحساسة إلى **المرحلة اللاحقة (P1)** بعد استيفاء متطلبات مراجعة Google وتقييم CASA.

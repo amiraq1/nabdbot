@@ -1,4 +1,4 @@
--- PR-2 (SEC-04 + SEC-07): Transactional SQL patterns for OIDC challenge consumption,
+-- PR-2 (SEC-04 + SEC-07): Transactional SQL patterns for Credential Manager OIDC challenges,
 -- pre-auth user_id resolution under FORCE RLS, atomic refresh token rotation,
 -- reuse detection, and session revocation.
 --
@@ -7,7 +7,7 @@
 -- GUC context leaks across pooled connections (TC-SEC-36b).
 
 -- =============================================================================
--- Pattern 1: OIDC Start (Insert Challenge with 300s TTL)
+-- Pattern 1: Credential Manager OIDC Start (Insert Challenge with 300s TTL)
 -- =============================================================================
 -- 1. Compute SHA-256 hex digests of CSPRNG `state` and `nonce` in app memory.
 -- 2. Pin `app.oidc_state_hash` transaction-locally, then insert challenge:
@@ -15,27 +15,29 @@
 -- BEGIN;
 -- SELECT set_config('app.oidc_state_hash', :state_hash, true);
 -- INSERT INTO public.oidc_auth_challenges (
---     state_hash, nonce_hash, code_verifier_hash, redirect_uri, expires_at
+--     state_hash, nonce_hash, code_challenge, redirect_uri, expires_at
 -- )
 -- VALUES (
---     :state_hash, :nonce_hash, :code_verifier_hash, :redirect_uri,
+--     :state_hash, :nonce_hash, NULL, NULL,
 --     now() + INTERVAL '300 seconds'
 -- )
 -- RETURNING id, expires_at;
 -- COMMIT;
 
 -- =============================================================================
--- Pattern 2: OIDC Exchange (Atomic Single-Use Challenge Consumption + Identity Lookup)
+-- Pattern 2: OIDC ID-token Sign-in (Atomic Single-Use Challenge Consumption + Identity Lookup)
 -- =============================================================================
 -- 1. Consume challenge atomically (FOR UPDATE + single-use + expiry check):
 --
 -- BEGIN;
 -- SELECT set_config('app.oidc_state_hash', :state_hash, true);
--- SELECT challenge_id, nonce_hash, code_verifier_hash, redirect_uri, status
+-- SELECT challenge_id, nonce_hash, status
 -- FROM public.consume_oidc_challenge(:state_hash);
 -- COMMIT;
 --
--- 2. After server-side Google token exchange & JWKS/iss/aud/exp/nonce/email_verified checks:
+-- 2. Verify the received Google ID token directly via Google JWKS: RS256 signature,
+--    exact configured audience, Google issuer, exp/iat, sub, verified email, and the
+--    SHA-256 hash of the server-issued single-use nonce. No code exchange or redirect.
 --    Resolve existing user_id via narrow SELECT-only RLS policy, or create user+identity:
 --
 -- BEGIN;

@@ -1,111 +1,81 @@
 package com.amnabd.nabdbot.data
 
-import java.net.URI
-import java.net.URLDecoder
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.Base64
-
-/** Exact redirect URI used by the backend contract and allowlist. */
-const val OIDC_REDIRECT_URI = "com.nabdbot.app:/oauth2redirect"
-
-internal data class OidcCallback(val code: String, val state: String)
-
-internal enum class OidcCallbackFailure {
-    INVALID_CALLBACK,
-    STATE_INVALID,
-    CODE_MISSING,
-    EXPIRED,
-    CANCELLED
-}
-
-internal class OidcCallbackException(val failure: OidcCallbackFailure) : Exception(
-    when (failure) {
-        OidcCallbackFailure.INVALID_CALLBACK -> "The sign-in callback is invalid."
-        OidcCallbackFailure.STATE_INVALID -> "The sign-in state is invalid."
-        OidcCallbackFailure.CODE_MISSING -> "The sign-in response did not include an authorization code."
-        OidcCallbackFailure.EXPIRED -> "The sign-in request expired."
-        OidcCallbackFailure.CANCELLED -> "Sign-in was cancelled."
-    }
+internal data class OidcStartResponse(
+    val state: String,
+    val nonce: String,
+    val expiresInSeconds: Long
 )
 
-/** PKCE helpers use a CSPRNG verifier and the unpadded base64url S256 encoding from RFC 7636. */
-internal object Pkce {
-    private const val VERIFIER_BYTES = 32
-    private const val MIN_VERIFIER_LENGTH = 43
-    private const val MAX_VERIFIER_LENGTH = 128
-    private const val UNRESERVED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+internal data class OidcTokenResponse(
+    val accessToken: String,
+    val expiresInSeconds: Long,
+    val refreshToken: String,
+    val refreshExpiresAt: String
+)
 
-    fun createVerifier(random: SecureRandom = SecureRandom()): String {
-        val bytes = ByteArray(VERIFIER_BYTES)
-        random.nextBytes(bytes)
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-    }
-
-    fun challenge(verifier: String): String {
-        require(verifier.length in MIN_VERIFIER_LENGTH..MAX_VERIFIER_LENGTH)
-        require(verifier.all { it in UNRESERVED })
-        val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
-    }
+/** Injectable boundary around Android Credential Manager; the server-issued nonce is passed verbatim. */
+internal fun interface GoogleIdTokenProvider {
+    suspend fun getIdToken(serverClientId: String, nonce: String): String
 }
 
 /**
- * Checks the app redirect, server-issued state, expiry, and authorization code. Pending state is
- * cleared in `finally` for success, provider cancellation, malformed callbacks, and mismatches.
+ * Executes the backend challenge, Google Credential Manager request and ID-token exchange as one
+ * cancellable operation. Pending state is encrypted in [SecureSessionStore] and always cleared.
  */
-internal fun validateAndClearOidcCallback(
-    rawCallback: String?,
-    pending: PendingOidcFlow?,
-    clearPending: () -> Unit,
-    nowEpochMillis: Long = System.currentTimeMillis()
-): OidcCallback {
-    return try {
-        val flow = pending ?: throw OidcCallbackException(OidcCallbackFailure.STATE_INVALID)
-        if (flow.expiresAtEpochMillis <= nowEpochMillis) {
-            throw OidcCallbackException(OidcCallbackFailure.EXPIRED)
+internal class OidcSignInFlow(
+    private val serverClientId: String,
+    private val start: suspend () -> Result<OidcStartResponse>,
+    private val credentialProvider: GoogleIdTokenProvider,
+    private val exchange: suspend (idToken: String, state: String, deviceId: String) -> Result<OidcTokenResponse>,
+    private val sessionStore: SecureSessionStore,
+    private val deviceId: () -> String = sessionStore::getOrCreateDeviceId,
+    private val nowEpochMillis: () -> Long = System::currentTimeMillis
+) {
+    suspend fun signIn(): UserSession {
+        sessionStore.clearPendingFlow()
+        require(serverClientId.isNotBlank()) { "Google sign-in is not configured." }
+
+        val challenge = start().getOrThrow()
+        require(challenge.state.length in MIN_CHALLENGE_LENGTH..MAX_CHALLENGE_LENGTH)
+        require(challenge.nonce.length in MIN_CHALLENGE_LENGTH..MAX_CHALLENGE_LENGTH)
+        require(challenge.state.all(::isOpaqueTokenCharacter))
+        require(challenge.nonce.all(::isOpaqueTokenCharacter))
+        require(challenge.expiresInSeconds in 1..MAX_CHALLENGE_TTL_SECONDS)
+
+        val pending = PendingOidcFlow(
+            state = challenge.state,
+            nonce = challenge.nonce,
+            expiresAtEpochMillis = nowEpochMillis() + challenge.expiresInSeconds * 1_000L
+        )
+        check(sessionStore.savePendingFlow(pending)) { "Unable to persist sign-in challenge." }
+
+        try {
+            val idToken = credentialProvider.getIdToken(serverClientId, challenge.nonce)
+            require(idToken.isNotBlank() && idToken.length <= MAX_ID_TOKEN_CHARS)
+            check(pending.expiresAtEpochMillis > nowEpochMillis()) { "Sign-in challenge expired." }
+            val currentDeviceId = deviceId()
+            val tokens = exchange(idToken, challenge.state, currentDeviceId).getOrThrow()
+            val session = UserSession(
+                accessToken = tokens.accessToken,
+                refreshToken = tokens.refreshToken,
+                expiresAtEpochMillis = nowEpochMillis() + tokens.expiresInSeconds * 1_000L,
+                refreshExpiresAt = tokens.refreshExpiresAt,
+                deviceId = currentDeviceId
+            )
+            check(sessionStore.saveSession(session)) { "Unable to persist authenticated session." }
+            return session
+        } finally {
+            sessionStore.clearPendingFlow(challenge.state)
         }
-        val uri = runCatching { URI(rawCallback ?: "") }.getOrNull()
-            ?: throw OidcCallbackException(OidcCallbackFailure.INVALID_CALLBACK)
-        val expected = URI(flow.redirectUri)
-        if (uri.scheme != expected.scheme || uri.rawPath != expected.rawPath ||
-            uri.rawAuthority != null || uri.rawFragment != null
-        ) {
-            throw OidcCallbackException(OidcCallbackFailure.INVALID_CALLBACK)
-        }
-        val parameters = parseQuery(uri.rawQuery)
-        val states = parameters["state"].orEmpty()
-        if (states.size != 1 || !constantTimeEquals(states.single(), flow.state)) {
-            throw OidcCallbackException(OidcCallbackFailure.STATE_INVALID)
-        }
-        if (parameters["error"].orEmpty().isNotEmpty()) {
-            throw OidcCallbackException(OidcCallbackFailure.CANCELLED)
-        }
-        val codes = parameters["code"].orEmpty()
-        if (codes.size != 1 || codes.single().isBlank()) {
-            throw OidcCallbackException(OidcCallbackFailure.CODE_MISSING)
-        }
-        OidcCallback(code = codes.single(), state = states.single())
-    } finally {
-        clearPending()
+    }
+
+    private fun isOpaqueTokenCharacter(char: Char): Boolean =
+        char.isLetterOrDigit() || char == '-' || char == '_' || char == '.'
+
+    private companion object {
+        const val MIN_CHALLENGE_LENGTH = 20
+        const val MAX_CHALLENGE_LENGTH = 256
+        const val MAX_CHALLENGE_TTL_SECONDS = 600L
+        const val MAX_ID_TOKEN_CHARS = 8_192
     }
 }
-
-private fun parseQuery(rawQuery: String?): Map<String, List<String>> {
-    if (rawQuery.isNullOrEmpty()) return emptyMap()
-    val result = linkedMapOf<String, MutableList<String>>()
-    rawQuery.split('&').forEach { pair ->
-        val separator = pair.indexOf('=')
-        val rawKey = if (separator < 0) pair else pair.substring(0, separator)
-        val rawValue = if (separator < 0) "" else pair.substring(separator + 1)
-        val key = runCatching { URLDecoder.decode(rawKey, Charsets.UTF_8.name()) }.getOrNull()
-            ?: throw OidcCallbackException(OidcCallbackFailure.INVALID_CALLBACK)
-        val value = runCatching { URLDecoder.decode(rawValue, Charsets.UTF_8.name()) }.getOrNull()
-            ?: throw OidcCallbackException(OidcCallbackFailure.INVALID_CALLBACK)
-        result.getOrPut(key) { mutableListOf() }.add(value)
-    }
-    return result
-}
-
-private fun constantTimeEquals(left: String, right: String): Boolean =
-    MessageDigest.isEqual(left.toByteArray(Charsets.UTF_8), right.toByteArray(Charsets.UTF_8))

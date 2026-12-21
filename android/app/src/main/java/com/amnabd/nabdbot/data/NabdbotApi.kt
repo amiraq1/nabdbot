@@ -64,19 +64,6 @@ data class MemoryItem(
     val status: String
 )
 
-data class OidcStartResponse(
-    val authorizationUrl: String,
-    val state: String,
-    val expiresInSeconds: Long
-)
-
-data class OidcTokenResponse(
-    val accessToken: String,
-    val expiresInSeconds: Long,
-    val refreshToken: String,
-    val refreshExpiresAt: String
-)
-
 private sealed interface SseEvent {
     data class Delta(val text: String) : SseEvent
     data class Completed(val provider: String, val model: String) : SseEvent
@@ -130,10 +117,8 @@ private fun applyUpgradeResponse(body: String) {
 
 /** Server-controlled messages are deliberately ignored so a malformed error cannot echo secrets. */
 private fun httpErrorMessage(code: Int, apiCode: String?): String = when (apiCode) {
-    "OIDC_REDIRECT_URI_REJECTED", "OIDC_REDIRECT_MISMATCH" ->
-        "عنوان إعادة التوجيه غير مقبول لهذا الخادم."
     "OIDC_UNAVAILABLE" -> "تسجيل الدخول غير متاح مؤقتاً. أعد المحاولة لاحقاً."
-    "OIDC_STATE_INVALID", "OIDC_PKCE_MISMATCH", "OIDC_PKCE_INVALID" ->
+    "OIDC_STATE_INVALID" ->
         "تعذّر التحقق من طلب تسجيل الدخول. ابدأ محاولة جديدة."
     "OIDC_ID_TOKEN_INVALID", "OIDC_EMAIL_UNVERIFIED" ->
         "تعذّر التحقق من حساب Google."
@@ -242,49 +227,36 @@ object NabdbotApi {
             }.mapFailure()
         }
 
-    /** POST /v1/auth/oidc/start using the backend's exact redirect_uri / PKCE schema. */
-    suspend fun startOidc(
-        baseUrl: String,
-        redirectUri: String,
-        codeChallenge: String
-    ): Result<OidcStartResponse> = withContext(Dispatchers.IO) {
+    /** POST /v1/auth/oidc/start to obtain server-issued state and nonce for Credential Manager. */
+    internal suspend fun startOidc(baseUrl: String): Result<OidcStartResponse> = withContext(Dispatchers.IO) {
         runCatching {
-            val body = JSONObject().apply {
-                put("redirect_uri", redirectUri)
-                put("code_challenge", codeChallenge)
-                put("code_challenge_method", "S256")
-            }.toString()
             val response = JSONObject(
-                executeRequest(baseUrl, "/v1/auth/oidc/start", "POST", body = body)
+                executeRequest(baseUrl, "/v1/auth/oidc/start", "POST", body = "{}")
             )
-            val authorizationUrl = response.optString("authorization_url")
             val state = response.optString("state")
+            val nonce = response.optString("nonce")
             val expiresIn = response.optLong("expires_in", 0L)
-            val authUrl = runCatching { URL(authorizationUrl) }.getOrNull()
-            if (authUrl?.protocol != "https" || authUrl.host.isBlank() ||
-                state.length !in 20..256 || expiresIn <= 0L
+            if (state.length !in 20..256 || nonce.length !in 20..256 ||
+                expiresIn !in 1..600L
             ) {
                 throw BackendException(0, "تعذّر بدء تسجيل الدخول بأمان.")
             }
-            OidcStartResponse(authorizationUrl, state, expiresIn)
+            OidcStartResponse(state, nonce, expiresIn)
         }.mapFailure()
     }
 
-    /** POST /v1/auth/oidc/exchange; the Google code is sent only in the JSON request body. */
-    suspend fun exchangeOidc(
+    /** POST /v1/auth/oidc/exchange; ID tokens are never logged or reflected in errors. */
+    internal suspend fun exchangeOidc(
         baseUrl: String,
-        code: String,
+        idToken: String,
         state: String,
-        codeVerifier: String,
-        redirectUri: String,
         deviceId: String
     ): Result<OidcTokenResponse> = withContext(Dispatchers.IO) {
         runCatching {
+            require(idToken.isNotBlank() && idToken.length <= 8_192)
             val body = JSONObject().apply {
-                put("code", code)
+                put("id_token", idToken)
                 put("state", state)
-                put("code_verifier", codeVerifier)
-                put("redirect_uri", redirectUri)
                 put("device_id", deviceId)
             }.toString()
             val json = JSONObject(

@@ -141,9 +141,8 @@ class TestBackendSlice1API(unittest.TestCase):
     def test_422_validation_errors_never_reflect_auth_credentials(self) -> None:
         app = create_app(settings=self._make_settings())
         refresh_token = "sentinel-refresh-token"
-        oidc_code = "synthetic-oidc-code-must-not-echo"
-        oidc_state = "synthetic-oidc-state-must-not-echo-0001"
-        code_verifier = "synthetic-verifier-must-not-echo"
+        oidc_token = "synthetic-id-token-must-not-echo"
+        oidc_nonce = "synthetic-nonce-must-not-echo"
 
         with TestClient(app) as client:
             refresh_response = client.post(
@@ -156,16 +155,11 @@ class TestBackendSlice1API(unittest.TestCase):
 
             oidc_response = client.post(
                 "/v1/auth/oidc/exchange",
-                json={
-                    "code": oidc_code,
-                    "state": oidc_state,
-                    "code_verifier": code_verifier,
-                    "redirect_uri": "com.nabdbot.app:/oauth2redirect",
-                },
+                json={"id_token": oidc_token, "nonce": oidc_nonce},
             )
             self.assertEqual(oidc_response.status_code, 422)
             self.assertIn("REQUEST_VALIDATION_ERROR", oidc_response.text)
-            for submitted_value in (oidc_code, oidc_state, code_verifier):
+            for submitted_value in (oidc_token, oidc_nonce, refresh_token):
                 self.assertNotIn(submitted_value, oidc_response.text)
             self.assertNotIn('"input"', oidc_response.text)
 

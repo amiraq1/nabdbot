@@ -25,11 +25,10 @@ data class UserSession(
     val displayName: String? = null
 )
 
-/** Short-lived OIDC values are persisted encrypted so browser round-trips survive process death. */
+/** Short-lived OIDC state and nonce stay encrypted while a sign-in attempt is active. */
 data class PendingOidcFlow(
     val state: String,
-    val codeVerifier: String,
-    val redirectUri: String,
+    val nonce: String,
     val expiresAtEpochMillis: Long
 )
 
@@ -152,8 +151,9 @@ class SecureSessionStore internal constructor(
         updateRecord { it.copy(pendingFlow = flow) }
 
     @Synchronized
-    fun clearPendingFlow() {
+    fun clearPendingFlow(expectedState: String? = null) {
         val record = readRecord() ?: return
+        if (expectedState != null && record.pendingFlow?.state != expectedState) return
         val updated = record.copy(pendingFlow = null)
         if (updated.session == null && updated.deviceId == null) {
             storage.clear()
@@ -250,8 +250,7 @@ class SecureSessionStore internal constructor(
         record.pendingFlow?.let { flow ->
             root.put("pending_oidc", JSONObject().apply {
                 put("state", flow.state)
-                put("code_verifier", flow.codeVerifier)
-                put("redirect_uri", flow.redirectUri)
+                put("nonce", flow.nonce)
                 put("expires_at_epoch_ms", flow.expiresAtEpochMillis)
             })
         }
@@ -273,13 +272,13 @@ class SecureSessionStore internal constructor(
             )
         }
         val pendingJson = root.optJSONObject("pending_oidc")
+        // Drop an obsolete browser/PKCE flow that has no nonce; preserve any valid session.
         val pendingFlow = pendingJson?.let {
-            PendingOidcFlow(
-                state = it.getString("state"),
-                codeVerifier = it.getString("code_verifier"),
-                redirectUri = it.getString("redirect_uri"),
-                expiresAtEpochMillis = it.getLong("expires_at_epoch_ms")
-            )
+            val state = it.optString("state").takeIf(String::isNotBlank)
+            val nonce = it.optString("nonce").takeIf(String::isNotBlank)
+            val expiry = it.optLong("expires_at_epoch_ms", 0L)
+            if (state == null || nonce == null || expiry <= 0L) null
+            else PendingOidcFlow(state, nonce, expiry)
         }
         return Record(
             session = session,

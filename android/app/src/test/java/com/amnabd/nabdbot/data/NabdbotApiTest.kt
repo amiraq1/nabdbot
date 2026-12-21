@@ -161,6 +161,69 @@ class NabdbotApiTest {
     }
 
     @Test
+    fun oidcStartAndExchangeUseServerNonceAndIdTokenWithoutBrowserFields() = runBlocking {
+        val startPath = "/v1/auth/oidc/start"
+        val exchangePath = "/v1/auth/oidc/exchange"
+        handlers[startPath] = { request, output ->
+            requests[startPath] = request.capture()
+            respond(
+                output,
+                201,
+                """{"state":"server-state-value-123456","nonce":"server-nonce-value-abcdef","expires_in":300}"""
+            )
+        }
+        handlers[exchangePath] = { request, output ->
+            requests[exchangePath] = request.capture()
+            respond(
+                output,
+                200,
+                """{"token_type":"Bearer","access_token":"access-token","expires_in":900,"refresh_token":"refresh-token","refresh_expires_at":"2030-01-01T00:00:00Z"}"""
+            )
+        }
+
+        val start = NabdbotApi.startOidc(baseUrl).getOrThrow()
+        val idToken = "signed-google-id-token-secret"
+        val tokens = NabdbotApi.exchangeOidc(
+            baseUrl = baseUrl,
+            idToken = idToken,
+            state = start.state,
+            deviceId = "test-device"
+        ).getOrThrow()
+
+        assertEquals("server-state-value-123456", start.state)
+        assertEquals("server-nonce-value-abcdef", start.nonce)
+        assertEquals(300L, start.expiresInSeconds)
+        assertEquals("access-token", tokens.accessToken)
+        val startRequest = requests.getValue(startPath)
+        assertEquals("{}", startRequest.body)
+        val exchangeBody = JSONObject(requests.getValue(exchangePath).body)
+        assertEquals(idToken, exchangeBody.getString("id_token"))
+        assertEquals(start.state, exchangeBody.getString("state"))
+        assertEquals("test-device", exchangeBody.getString("device_id"))
+        assertFalse(exchangeBody.has("code"))
+        assertFalse(exchangeBody.has("code_verifier"))
+        assertFalse(exchangeBody.has("redirect_uri"))
+    }
+
+    @Test
+    fun oidcExchangeDoesNotReflectIdTokenFromValidationError() = runBlocking {
+        val path = "/v1/auth/oidc/exchange"
+        val idToken = "id-token-must-never-appear-in-errors"
+        handlers[path] = { _, output ->
+            respond(output, 422, """{"error":{"message":"$idToken"}}""")
+        }
+
+        val result = NabdbotApi.exchangeOidc(
+            baseUrl = baseUrl,
+            idToken = idToken,
+            state = "server-state-value-123456",
+            deviceId = "test-device"
+        )
+
+        assertFalse(result.exceptionOrNull()?.message.orEmpty().contains(idToken))
+    }
+
+    @Test
     fun streamEventsUsesTicketHeaderAndParsesDeltaAndCompletion() = runBlocking {
         val ticketPath = "/v1/runs/run-1/stream-ticket"
         val eventPath = "/v1/runs/run-1/events"

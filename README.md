@@ -9,7 +9,7 @@
 
 **Nabdbot** هو تطبيق أندرويد مستقل للذكاء الاصطناعي المساعد يدعم العربية (`RTL`) أولاً والإنجليزية (`LTR`) بشكل أصيل، ويعتمد معمارية عميل-خادم آمنة بمبدأ **الأمن الافتراضي (`Secure-by-Default`)** و**الفشل المغلق (`Fail-Closed`)**:
 
-- **عميل أندرويد مستقل (`android/`):** Kotlin + Jetpack Compose، تخزين عبر Keystore، Google OIDC + PKCE بمتصفح النظام، وبث SSE عبر ترويسة `X-SSE-Ticket`.
+- **عميل أندرويد مستقل (`android/`):** Kotlin + Jetpack Compose، تخزين عبر Keystore، Google Credential Manager + ID Token مع تحقق خادمي، وبث SSE عبر ترويسة `X-SSE-Ticket`.
 - **الخادم الخلفي (`backend/`):** Python FastAPI Modular Monolith، يضم `Policy Engine` (`discussion` / `execute`)، و`Model Gateway` المالك للحصص الذرية ومنع التحويل الصامت للمدفوع، وسجل تدقيق ثنائي الطور (`intent`/`outcome`).
 - **المعالج غير المتزامن (`worker/`):** تنفيذ مهام الوكيل (`Outbox` / `Queue`) ضمن سقف `600s`، والتحقق الذري من الموافقات (`SELECT FOR UPDATE` + `action_hash` + `idempotency_key`).
 - **البنية التحتية (`infra/`):** خادم عكسي (`Caddy/Nginx`)، وكيل خروج شبكي معزول (`Egress Proxy`) ضد SSRF، وقاعدة بيانات `PostgreSQL` مع `FORCE ROW LEVEL SECURITY` وفصل الأدوار.

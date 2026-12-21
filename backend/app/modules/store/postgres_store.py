@@ -693,8 +693,8 @@ class PostgresStore:
     # ------------------------------------------------------------------
 
     def create_oidc_challenge(
-        self, *, state_hash: str, nonce_hash: str, code_challenge: str,
-        redirect_uri: str, ttl_seconds: int
+        self, *, state_hash: str, nonce_hash: str, code_challenge: str | None,
+        redirect_uri: str | None, ttl_seconds: int
     ) -> datetime:
         with self._transaction() as conn:
             conn.execute("SELECT set_config('app.oidc_state_hash', %s, true)", (state_hash,))
@@ -726,13 +726,11 @@ class PostgresStore:
             row = cur.fetchone()
         if row is None or row[4] != "consumed" or existing is None:
             raise OIDCChallengeError("OIDC state is invalid, expired, or already consumed")
-        if not existing[0]:
-            raise OIDCChallengeError("OIDC PKCE challenge is missing")
         return {
             "challenge_id": str(row[0]),
             "nonce_hash": str(row[1]).strip(),
             "redirect_uri": row[3],
-            "code_challenge": str(existing[0]).strip(),
+            "code_challenge": str(existing[0]).strip() if existing[0] else None,
         }
 
     def create_oidc_session(

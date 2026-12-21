@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
@@ -15,7 +17,9 @@ from typing import Any
 import uuid
 
 import pytest
+import jwt
 from fastapi.testclient import TestClient
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 try:
     import psycopg
@@ -25,7 +29,7 @@ except ImportError as exc:  # pragma: no cover - enforced by strict CI setup
     psycopg = pytest.importorskip("psycopg", reason="PostgreSQL driver required")
 
 from app.core.config import Settings
-from app.core.oidc import pkce_s256
+from app.core.oidc import GoogleOIDCClient
 from app.core.tokens import issue_access_token, verify_access_token
 from app.main import create_app
 from app.modules.gateway.client import GatewayResult, GatewayStreamDelta
@@ -36,7 +40,7 @@ from worker.runtime import ApprovalExecutor, ToolExecutionResult, ToolRegistry, 
 from worker.store import PostgresWorkerStore
 
 
-REDIRECT_URI = "com.nabdbot.app:/oauth2redirect"
+GOOGLE_WEB_CLIENT_ID = "postgres-api-test-web-client"
 
 
 def _strict_db() -> bool:
@@ -52,31 +56,64 @@ def _dsn(name: str) -> str:
     return value
 
 
-class FakeOIDCProvider:
+class LocalSignedOIDCProvider:
+    """Real RS256/JWKS verifier using a generated test key and no network access."""
+
     def __init__(self) -> None:
-        self.claims: dict[str, Any] = {
-            "sub": "unused-google-subject",
-            "email": "unused@example.invalid",
-            "email_verified": True,
-            "name": "API Test User",
+        self.private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        numbers = self.private_key.public_key().public_numbers()
+        self.jwk = {
+            "kty": "RSA",
+            "kid": "postgres-api-test-key",
+            "use": "sig",
+            "alg": "RS256",
+            "n": _b64url_uint(numbers.n),
+            "e": _b64url_uint(numbers.e),
         }
 
-    def authorization_url(
-        self, *, state: str, nonce: str, redirect_uri: str, code_challenge: str
-    ) -> str:
-        return (
-            "https://accounts.google.com/o/oauth2/v2/auth?"
-            f"state={state}&nonce={nonce}&redirect_uri={redirect_uri}&code_challenge={code_challenge}"
+        async def load_jwks() -> dict[str, Any]:
+            return {"keys": [self.jwk]}
+
+        self.client = GoogleOIDCClient(
+            Settings(app_env="test", google_web_client_id=GOOGLE_WEB_CLIENT_ID),
+            jwks_loader=load_jwks,
         )
 
-    async def exchange_code(
-        self, *, code: str, redirect_uri: str, code_verifier: str, nonce_hash: str
-    ) -> dict[str, Any]:
-        assert code
-        assert redirect_uri == REDIRECT_URI
-        assert code_verifier
-        assert len(nonce_hash) == 64
-        return dict(self.claims)
+    def issue_id_token(
+        self,
+        nonce: str,
+        *,
+        overrides: dict[str, Any] | None = None,
+        include_nonce: bool = True,
+    ) -> str:
+        now = int(datetime.now(timezone.utc).timestamp())
+        claims: dict[str, Any] = {
+            "iss": "https://accounts.google.com",
+            "sub": f"postgres-google-{uuid.uuid4().hex}",
+            "aud": GOOGLE_WEB_CLIENT_ID,
+            "exp": now + 300,
+            "iat": now,
+            "email": f"oidc-{uuid.uuid4().hex}@example.invalid",
+            "email_verified": True,
+            "name": "PostgreSQL API Test",
+        }
+        if include_nonce:
+            claims["nonce"] = nonce
+        claims.update(overrides or {})
+        return jwt.encode(
+            claims,
+            self.private_key,
+            algorithm="RS256",
+            headers={"kid": "postgres-api-test-key"},
+        )
+
+    async def verify_id_token(self, token: str, *, nonce_hash: str) -> dict[str, Any]:
+        return await self.client.verify_id_token(token, nonce_hash=nonce_hash)
+
+
+def _b64url_uint(value: int) -> str:
+    raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 class FakeGateway:
@@ -116,7 +153,7 @@ class ApiContext:
     client: TestClient
     store: PostgresStore
     settings: Settings
-    oidc: FakeOIDCProvider
+    oidc: LocalSignedOIDCProvider
     gateway: FakeGateway
     owner_dsn: str
     user_ids: list[str] = field(default_factory=list)
@@ -186,14 +223,13 @@ def pg_api(tmp_path: Path) -> Any:
         # Production startup and its strict TLS contract are covered by focused config tests.
         app_env="test",
         database_url=app_dsn,
-        oidc_client_id="postgres-api-test-client",
-        oidc_redirect_uris=(REDIRECT_URI,),
+        google_web_client_id=GOOGLE_WEB_CLIENT_ID,
         jwt_secret="test-only-jwt-signing-secret-with-at-least-32-bytes",
         nomask_api_key="test-only-provider-key",
         timings_path=timings_path,
     )
     store = PostgresStore.from_settings(settings)
-    oidc = FakeOIDCProvider()
+    oidc = LocalSignedOIDCProvider()
     gateway = FakeGateway()
     application = create_app(
         settings=settings,
@@ -718,54 +754,55 @@ def test_postgres_http_tenant_isolation_sse_retry_and_cancellation(pg_api: ApiCo
 
 def test_oidc_exchange_refresh_replay_and_logout_revoke_sessions(pg_api: ApiContext) -> None:
     ctx = pg_api
-    verifier = "a" * 43
     state_start = ctx.client.post(
         "/v1/auth/oidc/start",
-        json={"redirect_uri": REDIRECT_URI, "code_challenge": pkce_s256(verifier)},
+        json={},
     )
     assert state_start.status_code == 201, state_start.text
     state = state_start.json()["state"]
+    nonce = state_start.json()["nonce"]
     ctx.challenge_hashes.append(hashlib.sha256(state.encode("utf-8")).hexdigest())
 
-    wrong_pkce = ctx.client.post(
+    wrong_audience = ctx.client.post(
         "/v1/auth/oidc/exchange",
         json={
-            "code": "auth-code",
+            "id_token": ctx.oidc.issue_id_token(nonce, overrides={"aud": "wrong-web-client"}),
             "state": state,
-            "code_verifier": "b" * 43,
-            "redirect_uri": REDIRECT_URI,
             "device_id": "pixel-test",
         },
     )
-    assert wrong_pkce.status_code == 401
-    assert wrong_pkce.json()["error"]["code"] == "OIDC_PKCE_MISMATCH"
+    assert wrong_audience.status_code == 401
+    assert wrong_audience.json()["error"]["code"] == "OIDC_ID_TOKEN_INVALID"
 
-    verifier = "c" * 43
-    ctx.oidc.claims = {
-        "sub": f"valid-google-{uuid.uuid4().hex}",
-        "email": f"oidc-{uuid.uuid4().hex}@example.invalid",
-        "email_verified": True,
-        "name": "OIDC API Test",
-    }
     start = ctx.client.post(
         "/v1/auth/oidc/start",
-        json={"redirect_uri": REDIRECT_URI, "code_challenge": pkce_s256(verifier)},
+        json={},
     )
     assert start.status_code == 201, start.text
     state = start.json()["state"]
+    nonce = start.json()["nonce"]
     ctx.challenge_hashes.append(hashlib.sha256(state.encode("utf-8")).hexdigest())
+    subject = f"valid-google-{uuid.uuid4().hex}"
+    email = f"oidc-{uuid.uuid4().hex}@example.invalid"
+    id_token = ctx.oidc.issue_id_token(
+        nonce,
+        overrides={"sub": subject, "email": email, "name": "OIDC API Test"},
+    )
     exchanged = ctx.client.post(
         "/v1/auth/oidc/exchange",
         json={
-            "code": "valid-auth-code",
+            "id_token": id_token,
             "state": state,
-            "code_verifier": verifier,
-            "redirect_uri": REDIRECT_URI,
             "device_id": "pixel-test",
         },
     )
     assert exchanged.status_code == 200, exchanged.text
     body = exchanged.json()
+    replayed = ctx.client.post(
+        "/v1/auth/oidc/exchange", json={"id_token": id_token, "state": state}
+    )
+    assert replayed.status_code == 401
+    assert replayed.json()["error"]["code"] == "OIDC_STATE_INVALID"
     claims = verify_access_token(ctx.settings, body["access_token"])
     ctx.user_ids.append(claims["sub"])
     session_id = claims["sid"]
@@ -860,6 +897,62 @@ def test_oidc_exchange_refresh_replay_and_logout_revoke_sessions(pg_api: ApiCont
     assert ctx.client.post(
         "/v1/auth/refresh", json={"refresh_token": second_session["refresh_token"]}
     ).status_code == 401
+
+
+def test_postgres_oidc_rejects_expired_missing_and_replayed_nonce(pg_api: ApiContext) -> None:
+    ctx = pg_api
+
+    def start_challenge() -> tuple[str, str]:
+        response = ctx.client.post("/v1/auth/oidc/start", json={})
+        assert response.status_code == 201, response.text
+        state = response.json()["state"]
+        ctx.challenge_hashes.append(hashlib.sha256(state.encode("utf-8")).hexdigest())
+        return state, response.json()["nonce"]
+
+    expired_state, expired_nonce = start_challenge()
+    expired_token = ctx.oidc.issue_id_token(
+        expired_nonce,
+        overrides={"exp": int(time.time()) - 30},
+    )
+    expired = ctx.client.post(
+        "/v1/auth/oidc/exchange",
+        json={"id_token": expired_token, "state": expired_state},
+    )
+    assert expired.status_code == 401
+    assert expired.json()["error"]["code"] == "OIDC_ID_TOKEN_INVALID"
+
+    missing_state, missing_nonce = start_challenge()
+    missing_nonce_token = ctx.oidc.issue_id_token(missing_nonce, include_nonce=False)
+    missing_nonce_response = ctx.client.post(
+        "/v1/auth/oidc/exchange",
+        json={"id_token": missing_nonce_token, "state": missing_state},
+    )
+    assert missing_nonce_response.status_code == 401
+    assert missing_nonce_response.json()["error"]["code"] == "OIDC_ID_TOKEN_INVALID"
+
+    first_state, first_nonce = start_challenge()
+    first_token = ctx.oidc.issue_id_token(first_nonce)
+    first_login = ctx.client.post(
+        "/v1/auth/oidc/exchange",
+        json={"id_token": first_token, "state": first_state},
+    )
+    assert first_login.status_code == 200, first_login.text
+    first_claims = verify_access_token(ctx.settings, first_login.json()["access_token"])
+    ctx.user_ids.append(first_claims["sub"])
+
+    second_state, _second_nonce = start_challenge()
+    reused_nonce = ctx.client.post(
+        "/v1/auth/oidc/exchange",
+        json={"id_token": first_token, "state": second_state},
+    )
+    assert reused_nonce.status_code == 401
+    assert reused_nonce.json()["error"]["code"] == "OIDC_ID_TOKEN_INVALID"
+    first_state_replay = ctx.client.post(
+        "/v1/auth/oidc/exchange",
+        json={"id_token": first_token, "state": first_state},
+    )
+    assert first_state_replay.status_code == 401
+    assert first_state_replay.json()["error"]["code"] == "OIDC_STATE_INVALID"
 
 
 def test_postgres_api_quota_reservation_settlement_and_limit_boundary(pg_api: ApiContext) -> None:
@@ -1236,27 +1329,26 @@ def _create_account_for_deletion(ctx: ApiContext, subject: str) -> dict[str, str
 
 
 def _oidc_exchange(ctx: ApiContext, subject: str) -> Any:
-    verifier = "d" * 43
-    ctx.oidc.claims = {
-        "sub": subject,
-        "email": f"relogin-{uuid.uuid4().hex}@example.invalid",
-        "email_verified": True,
-        "name": "Reauthentication Test",
-    }
     start = ctx.client.post(
         "/v1/auth/oidc/start",
-        json={"redirect_uri": REDIRECT_URI, "code_challenge": pkce_s256(verifier)},
+        json={},
     )
     assert start.status_code == 201, start.text
     state = start.json()["state"]
+    nonce = start.json()["nonce"]
     ctx.challenge_hashes.append(hashlib.sha256(state.encode("utf-8")).hexdigest())
     return ctx.client.post(
         "/v1/auth/oidc/exchange",
         json={
-            "code": "deletion-test-code",
+            "id_token": ctx.oidc.issue_id_token(
+                nonce,
+                overrides={
+                    "sub": subject,
+                    "email": f"relogin-{uuid.uuid4().hex}@example.invalid",
+                    "name": "Reauthentication Test",
+                },
+            ),
             "state": state,
-            "code_verifier": verifier,
-            "redirect_uri": REDIRECT_URI,
             "device_id": "relogin-device",
         },
     )
