@@ -60,11 +60,12 @@ class SecurityFloorTest {
         assertEquals(FloorAge.EXPIRED, SecurityFloor.age(expiring, 87_001_000, 87_401_000))
     }
 
-    @Test fun expiredNewFloorsAndExactMirrorMismatchesAreRejected() {
-        assertTrue(SecurityFloor.isUsableAtAcceptance(600, 600_000))
-        assertTrue(SecurityFloor.isUsableAtAcceptance(601, 600_000))
-        assertTrue(SecurityFloor.isUsableAtAcceptance(600, 86_999_000))
-        assertFalse(SecurityFloor.isUsableAtAcceptance(600, 87_000_000))
+    @Test fun freshAndGraceAcceptanceWindowsHaveExactBoundaries() {
+        assertTrue(SecurityFloor.isFreshAtAcceptance(600, 599_999))
+        assertFalse(SecurityFloor.isFreshAtAcceptance(600, 600_000))
+        assertTrue(SecurityFloor.isWithinGraceAtAcceptance(600, 600_000))
+        assertTrue(SecurityFloor.isWithinGraceAtAcceptance(600, 86_999_000))
+        assertFalse(SecurityFloor.isWithinGraceAtAcceptance(600, 87_000_000))
         assertFalse(SecurityFloor.expiryMirrorMatches("2030-01-01T00:00:00.123Z", "2030-01-01T00:00:00Z"))
         assertTrue(SecurityFloor.expiryMirrorMatches("2030-01-01T00:00:00.123Z", "2030-01-01T00:00:00.123Z"))
     }

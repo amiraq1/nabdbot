@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import com.amnabd.nabdbot.BuildConfig
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -13,6 +15,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
+import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
+import java.util.Base64
 
 class SecurityFloorStoreTest {
     private data class Fixture(val envelope: FloorEnvelope, val keys: Map<String, ByteArray>)
@@ -22,6 +27,23 @@ class SecurityFloorStoreTest {
         ApiSecurityPolicy.minimumVersionCode = Long.MAX_VALUE
         ApiSecurityPolicy.stateListener = null
         ApiSecurityPolicy.onHardUpgradeMinimum = null
+    }
+
+    private class SigningFixture {
+        private val keyId = "ephemeral-store-test"
+        private val privateKey = Ed25519PrivateKeyParameters(SecureRandom())
+        val keys = mapOf(keyId to privateKey.generatePublicKey().encoded)
+
+        fun envelope(seq: Long, validUntil: Long): FloorEnvelope {
+            val validUntilText = Instant.ofEpochSecond(validUntil).toString()
+            val payload = "{\"key_id\":\"$keyId\",\"min_version_code\":7,\"seq\":$seq,\"valid_until\":\"$validUntilText\"}"
+            val raw = payload.toByteArray(StandardCharsets.UTF_8)
+            val signer = Ed25519Signer()
+            signer.init(true, privateKey)
+            signer.update(raw, 0, raw.size)
+            val signature = Base64.getUrlEncoder().withoutPadding().encodeToString(signer.generateSignature())
+            return FloorEnvelope(seq, 7L, validUntil, keyId, payload, signature, validUntilText)
+        }
     }
 
     @Test fun acceptedFloorSurvivesStoreRecreationAndExpiredCacheStillEnforcesMinimum() {
@@ -104,6 +126,42 @@ class SecurityFloorStoreTest {
         assertFalse(store.accept(fixture.envelope, graceBoundary, boundaryElapsed))
         assertEquals(recordAtBoundary, prefs.getString("record", null))
         assertEquals(FloorAge.EXPIRED, SecurityFloor.age(reverified, graceBoundary, boundaryElapsed))
+    }
+
+    @Test fun expiredFirstLaunchManifestInsideGraceIsRejectedWithoutCreatingCache() {
+        val signer = SigningFixture()
+        val prefs = MemoryPreferences()
+        val store = SecurityFloorStore(MemoryContext(prefs), signer.keys)
+        val validUntil = Instant.parse("2027-01-01T00:00:00Z").epochSecond
+        val wall = validUntil * 1_000L + 12L * 60L * 60L * 1_000L
+
+        assertFalse(store.accept(signer.envelope(seq = 1L, validUntil = validUntil), wall, 50_000L))
+        assertNull(prefs.getString("record", null))
+        assertNull(store.load())
+    }
+
+    @Test fun expiredHigherSequenceInsideGraceCannotReplaceCachedFloorOrVerifiedAt() {
+        val signer = SigningFixture()
+        val prefs = MemoryPreferences()
+        val store = SecurityFloorStore(MemoryContext(prefs), signer.keys)
+        val validUntil = Instant.parse("2027-01-01T00:00:00Z").epochSecond
+        val originalWall = validUntil * 1_000L - 12L * 60L * 60L * 1_000L
+        val originalElapsed = 50_000L
+        val first = signer.envelope(seq = 1L, validUntil = validUntil)
+        assertTrue(store.accept(first, originalWall, originalElapsed))
+        val originalRecord = prefs.getString("record", null)
+
+        val expiredWall = validUntil * 1_000L + 12L * 60L * 60L * 1_000L
+        val expiredElapsed = originalElapsed + expiredWall - originalWall
+        val cached = store.load()!!
+        assertEquals(FloorAge.GRACE, SecurityFloor.age(cached, expiredWall, expiredElapsed))
+        assertFalse(store.accept(signer.envelope(seq = 2L, validUntil = validUntil), expiredWall, expiredElapsed))
+
+        assertEquals(originalRecord, prefs.getString("record", null))
+        val unchanged = store.load()!!
+        assertEquals(1L, unchanged.seq)
+        assertEquals(originalWall, unchanged.verifiedWallMillis)
+        assertEquals(originalElapsed, unchanged.verifiedElapsedMillis)
     }
 
     @Test fun hardUpgradeMinimumSurvivesRestartAndCorruptFloorLoad() {

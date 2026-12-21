@@ -61,8 +61,15 @@ class SecurityFloorStore(context: Context, private val keys: Map<String, ByteArr
         return try {
             val candidate = SecurityFloor.verify(envelope, keys, revoked)
             val previous = load()
-            if (!SecurityFloor.isUsableAtAcceptance(candidate.validUntil, wall) ||
-                !SecurityFloor.accept(previous, candidate)) return false
+            val identicalCachedFloor = previous != null && candidate.seq == previous.seq &&
+                candidate.payload.contentEquals(previous.payload) &&
+                candidate.signature.contentEquals(previous.signature)
+            val validAtAcceptance = if (identicalCachedFloor) {
+                SecurityFloor.isWithinGraceAtAcceptance(candidate.validUntil, wall)
+            } else {
+                SecurityFloor.isFreshAtAcceptance(candidate.validUntil, wall)
+            }
+            if (!validAtAcceptance || !SecurityFloor.accept(previous, candidate)) return false
             val record = JSONObject()
                 .put("key_id", candidate.keyId)
                 .put("payload_b64", Base64.getEncoder().encodeToString(candidate.payload))

@@ -30,7 +30,9 @@ object SecurityFloor {
     const val GRACE_SECONDS = 86_400L
 
     fun expiryMirrorMatches(payloadValue: String, envelopeValue: String): Boolean = payloadValue == envelopeValue
-    fun isUsableAtAcceptance(validUntilEpochSeconds: Long, nowWallMillis: Long): Boolean =
+    fun isFreshAtAcceptance(validUntilEpochSeconds: Long, nowWallMillis: Long): Boolean =
+        nowWallMillis / 1000L < validUntilEpochSeconds
+    fun isWithinGraceAtAcceptance(validUntilEpochSeconds: Long, nowWallMillis: Long): Boolean =
         nowWallMillis / 1000L < validUntilEpochSeconds + GRACE_SECONDS
 
     fun verify(envelope: FloorEnvelope, trustedKeys: Map<String, ByteArray>, revokedIds: Set<String> = emptySet()): VerifiedFloor {
