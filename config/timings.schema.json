@@ -120,6 +120,8 @@
       "additionalProperties": false,
       "required": [
         "request_timeout_seconds",
+        "total_deadline_seconds",
+        "max_output_bytes",
         "total_stream_timeout_seconds",
         "max_stream_output_bytes",
         "max_retries",
@@ -131,6 +133,16 @@
           "type": "integer",
           "minimum": 10,
           "maximum": 60
+        },
+        "total_deadline_seconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 600
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 65536,
+          "maximum": 4194304
         },
         "total_stream_timeout_seconds": {
           "type": "integer",

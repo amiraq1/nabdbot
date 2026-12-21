@@ -66,6 +66,95 @@ def test_environment_defaults_to_production_and_missing_config_fails_startup() -
 
 
 @pytest.mark.parametrize(
+    "missing_field",
+    ["cloudflare_account_id", "cloudflare_api_token", "cloudflare_model_id"],
+)
+def test_cloudflare_selection_requires_all_explicit_provider_fields(missing_field: str) -> None:
+    values: dict[str, object] = {
+        "active_model_provider": "cloudflare",
+        "cloudflare_account_id": "a" * 32,
+        "cloudflare_api_token": "cloudflare-test-token",
+        "cloudflare_model_id": "@cf/openai/gpt-oss-120b",
+    }
+    values[missing_field] = None
+    env_names = {
+        "cloudflare_account_id": "CLOUDFLARE_ACCOUNT_ID",
+        "cloudflare_api_token": "CLOUDFLARE_API_TOKEN",
+        "cloudflare_model_id": "CLOUDFLARE_MODEL_ID",
+    }
+    with pytest.raises(ValueError, match=env_names[missing_field]):
+        Settings(**values)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("cloudflare_account_id", "not-an-account-id", "CLOUDFLARE_ACCOUNT_ID"),
+        ("cloudflare_model_id", "https://example.com", "CLOUDFLARE_MODEL_ID"),
+        ("cloudflare_model_id", "@cf/openai/../secret", "CLOUDFLARE_MODEL_ID"),
+    ],
+)
+def test_cloudflare_identifiers_fail_closed(
+    field: str, value: str, message: str
+) -> None:
+    values: dict[str, object] = {
+        "active_model_provider": "cloudflare",
+        "cloudflare_account_id": "a" * 32,
+        "cloudflare_api_token": "cloudflare-test-token",
+        "cloudflare_model_id": "@cf/openai/gpt-oss-120b",
+    }
+    values[field] = value
+    with pytest.raises(ValueError, match=message):
+        Settings(**values)  # type: ignore[arg-type]
+
+
+def test_cloudflare_environment_mapping_production_requirements_and_hidden_token() -> None:
+    token = "cloudflare-production-test-token"
+    settings = Settings.from_env(
+        {
+            "NABDBOT_ENV": "test",
+            "NABDBOT_MODEL_PROVIDER": "cloudflare",
+            "CLOUDFLARE_ACCOUNT_ID": "a" * 32,
+            "CLOUDFLARE_API_TOKEN": token,
+            "CLOUDFLARE_MODEL_ID": "@cf/openai/gpt-oss-120b",
+        }
+    )
+    assert settings.effective_model_provider == "cloudflare"
+    assert settings.model_quota_provider == "cloudflare"
+    assert settings.model_quota_id == "gpt-oss-120b"
+    assert token not in repr(settings)
+
+    production = _production_settings(
+        active_model_provider="cloudflare",
+        nomask_api_key=None,
+        cloudflare_account_id="a" * 32,
+        cloudflare_api_token=token,
+        cloudflare_model_id="@cf/openai/gpt-oss-120b",
+    )
+    production.validate_production()
+
+
+def test_http_422_and_logs_do_not_reflect_cloudflare_api_token(caplog: pytest.LogCaptureFixture) -> None:
+    token = "never-reflect-cloudflare-token"
+    settings = Settings(
+        app_env="test",
+        active_model_provider="cloudflare",
+        cloudflare_account_id="a" * 32,
+        cloudflare_api_token=token,
+        cloudflare_model_id="@cf/openai/gpt-oss-120b",
+        egress_proxy_url="http://egress-proxy-backend:3128",
+    )
+    with TestClient(create_app(settings=settings, store=InMemoryStore())) as client:
+        response = client.post(
+            "/v1/auth/oidc/start",
+            json={"CLOUDFLARE_API_TOKEN": token},
+        )
+    assert response.status_code == 422
+    assert token not in response.text
+    assert token not in caplog.text
+
+
+@pytest.mark.parametrize(
     "value",
     [
         "http://egress-proxy-worker:3129",

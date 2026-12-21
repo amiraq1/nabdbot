@@ -265,7 +265,12 @@ def _security_floor_expiry(ttl_seconds: int) -> datetime:
 
 
 async def _reserve_quota(
-    store: Any, *, user_id: str, model: str, messages: list[dict[str, str]]
+    store: Any,
+    *,
+    user_id: str,
+    provider: str,
+    model: str,
+    messages: list[dict[str, str]],
 ) -> dict[str, Any] | None:
     reserve = getattr(store, "reserve_model_quota", None)
     if reserve is None:
@@ -274,7 +279,7 @@ async def _reserve_quota(
     result = await asyncio.to_thread(
         reserve,
         user_id=user_id,
-        provider="nomask",
+        provider=provider,
         model=model,
         estimated_tokens=estimated_tokens,
         allow_paid_fallback=False,
@@ -288,7 +293,7 @@ async def _reserve_quota(
             details={"reason": result.get("reason"), "status": result.get("status")},
         )
     return {
-        "provider": "nomask",
+        "provider": provider,
         "model": model,
         "estimated_tokens": estimated_tokens,
         "minute_window_start": result["minute_window_start"],
@@ -1123,9 +1128,7 @@ def create_app(
             "status": "ok",
             "slice": "production-postgres" if isinstance(app.state.store, PostgresStore) else "dev-memory",
             "spec_version": app.state.timings.spec_version,
-            "provider_mode": (
-                "nomask" if app.state.settings.nomask_api_key else "dev-echo"
-            ),
+            "provider_mode": app.state.settings.effective_model_provider,
             "auth_mode": (
                 "jwt"
                 if app.state.settings.app_env == "production"
@@ -1290,7 +1293,8 @@ def create_app(
             quota_reservation = await _reserve_quota(
                 app.state.store,
                 user_id=auth.user_id,
-                model=app.state.settings.nomask_model,
+                provider=app.state.settings.model_quota_provider,
+                model=app.state.settings.model_quota_id,
                 messages=gateway_messages,
             )
 

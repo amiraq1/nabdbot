@@ -96,6 +96,28 @@ def test_egress_proxy_has_distinct_listeners_and_hardened_digest_pinned_image() 
     assert 'CMD ["python", "-m", "app.egress.proxy_server"]' in dockerfile
 
 
+def test_cloudflare_provider_environment_is_backend_only_and_file_secret_capable() -> None:
+    services = _compose()["services"]
+    backend_env = services["backend"]["environment"]
+    worker_env = services["worker"]["environment"]
+    assert backend_env["NABDBOT_MODEL_PROVIDER"] == "${NABDBOT_MODEL_PROVIDER:-}"
+    assert backend_env["CLOUDFLARE_ACCOUNT_ID"] == "${CLOUDFLARE_ACCOUNT_ID:-}"
+    assert backend_env["CLOUDFLARE_API_TOKEN"] == "${CLOUDFLARE_API_TOKEN:-}"
+    assert backend_env["CLOUDFLARE_API_TOKEN_FILE"] == "${CLOUDFLARE_API_TOKEN_FILE:-}"
+    assert backend_env["CLOUDFLARE_MODEL_ID"] == "${CLOUDFLARE_MODEL_ID:-}"
+    assert not any(key.startswith("CLOUDFLARE_") for key in worker_env)
+
+    example = (ROOT / "infra" / ".env.example").read_text(encoding="utf-8")
+    assert "CLOUDFLARE_API_TOKEN=" in example
+    assert "CLOUDFLARE_API_TOKEN_FILE=" in example
+    proxy_source = (ROOT / "backend" / "app" / "egress" / "proxy_server.py").read_text(
+        encoding="utf-8"
+    )
+    assert '"api.cloudflare.com"' in proxy_source
+    assert 'allowed_ports=frozenset({443})' in proxy_source
+    assert 'WORKER_POLICY = ServicePolicy("worker", None)' in proxy_source
+
+
 def test_database_urls_are_tls_verified_and_role_specific() -> None:
     services = _compose()["services"]
     backend_env = services["backend"]["environment"]

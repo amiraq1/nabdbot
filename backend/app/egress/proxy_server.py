@@ -30,6 +30,7 @@ from .policy import (
 BACKEND_ALLOWED_HOSTS = frozenset(
     {
         "accounts.google.com",
+        "api.cloudflare.com",
         "api.nomask.ai",
         "oauth2.googleapis.com",
         "www.googleapis.com",
