@@ -282,3 +282,20 @@ def test_operational_scripts_are_present_and_smoke_runner_runs_migrations_twice(
     assert "ci_egress_runtime_probe.py" in smoke
     assert "https://localhost:8443/healthz" in smoke
     assert "infra-smoke-not-found" in smoke
+    assert "ci_worker_cycle_probe.py" in smoke
+    assert "worker_stability_start" in smoke
+    assert '[ "$worker_stability_duration" -lt 60 ]' in smoke
+    assert "docker inspect" in smoke
+
+
+def test_worker_set_privilege_migration_preserves_membership_and_execute_grants() -> None:
+    migration = (
+        ROOT / "backend" / "db" / "migrations" / "0014_worker_login_set_privileges.sql"
+    ).read_text(encoding="utf-8")
+    assert "pg_has_role(session_user, ''nabdbot_worker'', ''USAGE'')" in migration
+    assert "pg_has_role(session_user, ''nabdbot_worker'', ''SET'')" in migration
+    assert "v_updated <> 6" in migration
+    assert "outbox_worker_discovery_owner_select" in migration
+    assert "TO nabdbot_owner" in migration
+    assert re.search(r"(?m)^\s*GRANT\b", migration, re.IGNORECASE) is None
+    assert re.search(r"(?m)^\s*REVOKE\b", migration, re.IGNORECASE) is None

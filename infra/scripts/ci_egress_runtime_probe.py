@@ -49,16 +49,30 @@ def _assert_no_direct_route() -> None:
         print("OBSERVED direct_tcp=blocked")
 
 
+def _assert_direct_probe_control(proxy_url: str, allowed_url: str) -> None:
+    parsed = urlsplit(allowed_url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise AssertionError("positive egress control requires an HTTPS hostname")
+    authority = f"{parsed.hostname}:{parsed.port or 443}"
+    status = _connect_status(proxy_url, authority)
+    if status != 200:
+        raise AssertionError(f"positive egress control CONNECT returned status {status}")
+    print(f"OBSERVED direct_egress_probe_control=tool_active proxy_CONNECT_status={status}")
+
+
 def _assert_embedded_dns() -> None:
     try:
         answers = socket.getaddrinfo("example.com", 443, type=socket.SOCK_STREAM)
     except OSError as error:
-        raise AssertionError(
-            f"Docker embedded DNS could not resolve external example.com: {type(error).__name__}"
-        ) from error
+        print(f"OBSERVED internal_external_dns=not_resolved error={type(error).__name__}")
+        return
     if not answers:
-        raise AssertionError("Docker embedded DNS returned no external example.com addresses")
-    print(f"OBSERVED internal_external_dns=resolved answers={len(answers)}")
+        print("OBSERVED internal_external_dns=not_resolved answers=0")
+        return
+    print(
+        "OBSERVED OPEN_RISK docker_embedded_dns_external_resolution=resolved "
+        f"potential_dns_exfiltration_channel=true answers={len(answers)}"
+    )
 
 
 def _assert_wrong_listener_unreachable(host: str, port: int) -> None:
@@ -107,6 +121,7 @@ def main() -> None:
     else:
         raise SystemExit("NABDBOT_EGRESS_SERVICE must be backend or worker")
 
+    _assert_direct_probe_control(proxy_url, allowed_url)
     _assert_no_direct_route()
     _assert_embedded_dns()
     _assert_wrong_listener_unreachable(wrong_host, wrong_port)

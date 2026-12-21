@@ -55,15 +55,35 @@ done
 "${COMPOSE[@]}" run --rm --no-deps --entrypoint python worker - NABDBOT_WORKER_DATABASE_URL \
   < infra/scripts/check_runtime_roles.py
 "${COMPOSE[@]}" up -d worker
-for attempt in $(seq 1 5); do
-  if ! "${COMPOSE[@]}" ps --status running --services | grep -qx worker; then
-    if [ "$attempt" -eq 5 ]; then
-      echo "Compose worker service did not remain running after startup" >&2
-      exit 1
-    fi
+worker_container_id="$("${COMPOSE[@]}" ps -q worker)"
+if [ -z "$worker_container_id" ]; then
+  echo "Compose worker service has no container ID" >&2
+  exit 1
+fi
+worker_stability_start="$(date +%s)"
+for attempt in $(seq 1 60); do
+  worker_runtime_state="$(docker inspect --format '{{.State.Running}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$worker_container_id")"
+  IFS='|' read -r worker_running worker_restart_count worker_health <<< "$worker_runtime_state"
+  if [ "$worker_running" != "true" ] || [ "$worker_restart_count" != "0" ]; then
+    echo "Compose worker stability failed at second $attempt: running=$worker_running restart_count=$worker_restart_count health=$worker_health" >&2
+    exit 1
+  fi
+  if [ "$worker_health" != "none" ] && [ "$worker_health" != "healthy" ]; then
+    echo "Compose worker healthcheck is not healthy at second $attempt: $worker_health" >&2
+    exit 1
   fi
   sleep 1
 done
+worker_stability_duration=$(( $(date +%s) - worker_stability_start ))
+if [ "$worker_stability_duration" -lt 60 ]; then
+  echo "Compose worker was monitored for only ${worker_stability_duration}s; expected at least 60s" >&2
+  exit 1
+fi
+printf 'OBSERVED worker_stability=%ss running=true health=%s restart_count=0\n' \
+  "$worker_stability_duration" "$worker_health"
+
+"${COMPOSE[@]}" exec -T worker python - \
+  < infra/scripts/ci_worker_cycle_probe.py
 
 "${COMPOSE[@]}" exec -T -e NABDBOT_EGRESS_SERVICE=backend backend python - \
   https://accounts.google.com/ example.com \
@@ -76,4 +96,4 @@ health_status="$(curl --insecure --silent --show-error --output /dev/null --writ
 [ "$health_status" = 200 ] || { echo "Expected HTTPS /healthz=200, got $health_status" >&2; exit 1; }
 not_found_status="$(curl --insecure --silent --show-error --output /dev/null --write-out '%{http_code}' https://localhost:8443/infra-smoke-not-found)"
 [ "$not_found_status" = 404 ] || { echo "Expected HTTPS unknown path=404, got $not_found_status" >&2; exit 1; }
-printf 'Compose smoke passed: two migration runs, PostgreSQL TLS/role sessions, proxy HTTPS health=200 and unknown-path=404, and backend/worker isolated egress probes.\n'
+printf 'Compose smoke passed: two migration runs, worker outbox cycle, worker stability, PostgreSQL TLS/role sessions, proxy HTTPS health=200 and unknown-path=404, and backend/worker egress probes. DNS status recorded; this is not a Zero Egress claim.\n'
