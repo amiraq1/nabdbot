@@ -151,6 +151,15 @@ def test_runtime_images_are_hardened_for_read_only_non_root_execution() -> None:
         assert "USER 10001" in dockerfile
         assert "python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14" in dockerfile
         assert "requirements.txt" in dockerfile
+    worker_dockerfile = (ROOT / "infra" / "docker" / "Dockerfile.worker").read_text(
+        encoding="utf-8"
+    )
+    worker_ignore = (
+        ROOT / "infra" / "docker" / "Dockerfile.worker.dockerignore"
+    ).read_text(encoding="utf-8")
+    assert "COPY --chown=10001:10001 config/timings.json /srv/nabdbot/config/timings.json" in worker_dockerfile
+    assert "!config/" in worker_ignore
+    assert "!config/timings.json" in worker_ignore
     services = _compose()["services"]
     for service in ("backend", "worker"):
         assert services[service]["read_only"] is True

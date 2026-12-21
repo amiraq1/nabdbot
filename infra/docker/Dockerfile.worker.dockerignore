@@ -14,6 +14,8 @@
 !worker/runtime.py
 !worker/store.py
 !worker/web_fetch.py
+!config/
+!config/timings.json
 !infra/
 !infra/scripts/
 !infra/scripts/secret_env.py
