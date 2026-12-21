@@ -134,6 +134,7 @@ def test_postgres_is_digest_pinned_tls_enabled_and_migrations_are_ops_only() -> 
     assert "./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro" in postgres["volumes"]
     assert compose["volumes"]["caddy_config"] is None
     postgres_config = (ROOT / "infra" / "postgres" / "postgresql.conf").read_text(encoding="utf-8")
+    assert "listen_addresses = '*'" in postgres_config
     assert "ssl = on" in postgres_config
     assert "ssl_min_protocol_version = 'TLSv1.2'" in postgres_config
     assert "hba_file = '/etc/postgresql/pg_hba.conf'" in postgres_config
