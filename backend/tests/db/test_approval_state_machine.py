@@ -1016,11 +1016,12 @@ def test_postgres_restart_preserves_privileges_triggers_and_state(
 ) -> None:
     data_dir = os.environ.get("NABDBOT_TEST_PG_DATA_DIR", "").strip()
     pg_ctl = _pg_ctl()
-    if not data_dir or not pg_ctl:
-        pytest.skip(
-            "restart test requires NABDBOT_TEST_PG_DATA_DIR and pg_ctl for a local disposable server; "
-            "CI uses a service container that cannot be restarted from the job"
-        )
+    restart_command = os.environ.get("NABDBOT_TEST_PG_RESTART_COMMAND", "").strip()
+    if not restart_command and (not data_dir or not pg_ctl):
+        message = "restart test requires NABDBOT_TEST_PG_RESTART_COMMAND or a local disposable server with NABDBOT_TEST_PG_DATA_DIR and pg_ctl"
+        if os.environ.get("NABDBOT_STRICT_DB_TESTS", "").strip() == "1":
+            pytest.fail(message, pytrace=False)
+        pytest.skip(message)
 
     user_a = seeded_gateway_tenants["a"]
     ap = _approve(user_a)
@@ -1028,16 +1029,24 @@ def test_postgres_restart_preserves_privileges_triggers_and_state(
         with worker.transaction():
             assert _consume(worker, user_a, ap)[2] == "consumed"
 
-    # The restarted postmaster inherits stdio, so never capture it through pipes.
-    log_path = os.path.join(data_dir, "restart-test.log")
-    result = subprocess.run(
-        [pg_ctl, "restart", "-D", data_dir, "-m", "fast", "-w", "-t", "60", "-l", log_path],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=120,
-    )
-    assert result.returncode == 0, f"pg_ctl restart failed; see {log_path}"
+    if restart_command:
+        result = subprocess.run(
+            [restart_command],
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+        )
+        assert result.returncode == 0, "configured PostgreSQL restart command failed"
+    else:
+        # The restarted postmaster inherits stdio, so never capture it through pipes.
+        log_path = os.path.join(data_dir, "restart-test.log")
+        result = subprocess.run(
+            [pg_ctl, "restart", "-D", data_dir, "-m", "fast", "-w", "-t", "60", "-l", log_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+        )
+        assert result.returncode == 0, f"pg_ctl restart failed; see {log_path}"
 
     deadline = time.time() + 30
     while True:
@@ -1085,6 +1094,5 @@ def test_postgres_restart_preserves_privileges_triggers_and_state(
         with pytest.raises((pg_errors.DataException, pg_errors.CheckViolation)):
             with owner.transaction():
                 _move(owner, user_a, ap["id"], "approved")
-
 
 

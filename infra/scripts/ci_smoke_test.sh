@@ -60,6 +60,27 @@ if [ -z "$worker_container_id" ]; then
   echo "Compose worker service has no container ID" >&2
   exit 1
 fi
+"${COMPOSE[@]}" exec -T worker python - <<'PY'
+import os
+import stat
+from pathlib import Path
+
+from backend.app.egress.policy import load_egress_policy
+
+path = Path("/srv/nabdbot/config/timings.json")
+metadata = path.stat()
+mode = stat.S_IMODE(metadata.st_mode)
+if os.geteuid() != 10001 or metadata.st_uid != 10001:
+    raise SystemExit(f"worker policy owner mismatch: euid={os.geteuid()} uid={metadata.st_uid}")
+if mode != 0o444 or mode & 0o222:
+    raise SystemExit(f"worker policy is not read-only mode=0{mode:o}")
+policy = load_egress_policy()
+print(
+    "OBSERVED worker_policy_loaded=true "
+    f"uid={metadata.st_uid} mode={mode:04o} "
+    f"allowed_ports={','.join(map(str, sorted(policy.allowed_ports)))}"
+)
+PY
 worker_stability_start="$(date +%s)"
 for attempt in $(seq 1 60); do
   worker_runtime_state="$(docker inspect --format '{{.State.Running}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$worker_container_id")"

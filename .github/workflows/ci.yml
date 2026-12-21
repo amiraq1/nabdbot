@@ -301,11 +301,25 @@ jobs:
           PGPASSWORD: ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
           PYTHONPATH: backend
           NABDBOT_STRICT_DB_TESTS: "1"
+          NABDBOT_TEST_PG_RESTART_COMMAND: ${{ runner.temp }}/restart-postgres-service
         run: |
           if ! command -v psql >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends postgresql-client
           fi
+
+          cat > "$NABDBOT_TEST_PG_RESTART_COMMAND" <<'BASH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mapfile -t service_ids < <(docker ps --filter 'ancestor=postgres:16-alpine' --format '{{.ID}}')
+          if [ "${#service_ids[@]}" -ne 1 ]; then
+            printf 'Expected exactly one postgres:16-alpine service container; found %s\n' "${#service_ids[@]}" >&2
+            docker ps --filter 'ancestor=postgres:16-alpine' --no-trunc >&2
+            exit 1
+          fi
+          docker restart "${service_ids[0]}"
+          BASH
+          chmod 700 "$NABDBOT_TEST_PG_RESTART_COMMAND"
 
           PG_HOST="127.0.0.1"
           PG_PORT="5432"

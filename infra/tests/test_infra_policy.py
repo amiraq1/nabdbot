@@ -157,7 +157,7 @@ def test_runtime_images_are_hardened_for_read_only_non_root_execution() -> None:
     worker_ignore = (
         ROOT / "infra" / "docker" / "Dockerfile.worker.dockerignore"
     ).read_text(encoding="utf-8")
-    assert "COPY --chown=10001:10001 config/timings.json /srv/nabdbot/config/timings.json" in worker_dockerfile
+    assert "COPY --chown=10001:10001 --chmod=0444 config/timings.json /srv/nabdbot/config/timings.json" in worker_dockerfile
     assert "!config/" in worker_ignore
     assert "!config/timings.json" in worker_ignore
     services = _compose()["services"]
@@ -288,6 +288,9 @@ def test_operational_scripts_are_present_and_smoke_runner_runs_migrations_twice(
     assert 'logs --no-color --tail=120 postgres migrate backend worker egress-proxy proxy' in smoke
     assert 'NABDBOT_EGRESS_SERVICE=backend backend python -' in smoke
     assert 'NABDBOT_EGRESS_SERVICE=worker worker python -' in smoke
+    assert "worker_policy_loaded=true" in smoke
+    assert "load_egress_policy()" in smoke
+    assert "mode={mode:04o}" in smoke
     assert "ci_egress_runtime_probe.py" in smoke
     assert "https://localhost:8443/healthz" in smoke
     assert "infra-smoke-not-found" in smoke
