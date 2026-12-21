@@ -31,6 +31,7 @@ class NabdbotApiTest {
         val authorization: String?,
         val sseTicket: String?,
         val providerKey: String?,
+        val appVersionCode: String?,
         val body: String
     )
 
@@ -49,6 +50,7 @@ class NabdbotApiTest {
                 authorization = headers["authorization"],
                 sseTicket = headers["x-sse-ticket"],
                 providerKey = headers["x-provider-key"],
+                appVersionCode = headers["x-app-version-code"],
                 body = body
             )
         }
@@ -65,6 +67,12 @@ class NabdbotApiTest {
 
     @Before
     fun startServer() {
+        ApiSecurityPolicy.initialized = true
+        ApiSecurityPolicy.minimumVersionCode = 0L
+        ApiSecurityPolicy.executeAllowed = true
+        ApiSecurityPolicy.hardUpgradeRequired = false
+        ApiSecurityPolicy.onHardUpgradeMinimum = null
+        ApiSecurityPolicy.stateListener = null
         server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         accepting = true
         serverThread = Thread {
@@ -85,6 +93,10 @@ class NabdbotApiTest {
     @After
     fun stopServer() {
         NabdbotApi.configureSessionStore(null)
+        ApiSecurityPolicy.reset()
+        ApiSecurityPolicy.minimumVersionCode = Long.MAX_VALUE
+        ApiSecurityPolicy.onHardUpgradeMinimum = null
+        ApiSecurityPolicy.stateListener = null
         accepting = false
         server.close()
         serverThread.join(2_000)
@@ -115,6 +127,7 @@ class NabdbotApiTest {
         val body = JSONObject(request.body)
         assertEquals("POST", request.method)
         assertEquals("Bearer dev-token", request.authorization)
+        assertEquals(com.amnabd.nabdbot.BuildConfig.VERSION_CODE.toString(), request.appVersionCode)
         assertEquals("provider-secret", request.providerKey)
         assertEquals("hello \"world\"", body.getString("content"))
         assertEquals("discussion", body.getString("mode"))
@@ -191,8 +204,10 @@ class NabdbotApiTest {
         val ticketRequest = requests.getValue(ticketPath)
         val eventsRequest = requests.getValue(eventPath)
         assertEquals("POST", ticketRequest.method)
+        assertEquals(com.amnabd.nabdbot.BuildConfig.VERSION_CODE.toString(), ticketRequest.appVersionCode)
         assertEquals("Bearer dev-token", ticketRequest.authorization)
         assertEquals("GET", eventsRequest.method)
+        assertEquals(com.amnabd.nabdbot.BuildConfig.VERSION_CODE.toString(), eventsRequest.appVersionCode)
         assertEquals("one-time-ticket", eventsRequest.sseTicket)
         assertEquals("Bearer dev-token", eventsRequest.authorization)
         assertNull(eventsRequest.rawQuery)
@@ -473,9 +488,31 @@ class NabdbotApiTest {
     }
 
     private fun makeSessionStore(): SecureSessionStore = SecureSessionStore(
-        storage = MemoryEncryptedSessionStorage(),
-        cipher = TestSessionCipher()
-    )
+    storage = MemoryEncryptedSessionStorage(),
+    cipher = TestSessionCipher()
+)
+
+    @Test
+    fun structured426PersistsMinimumAndBlocksAllSubsequentServerRequests() = runBlocking {
+        val path = "/v1/conversations"
+        val requestCount = AtomicInteger()
+        val persistedMinimum = AtomicReference<Long?>()
+        ApiSecurityPolicy.onHardUpgradeMinimum = { persistedMinimum.set(it) }
+        handlers[path] = { _, output ->
+            requestCount.incrementAndGet()
+            respond(output, 426, """{"error":{"code":"APP_VERSION_UPGRADE_REQUIRED"},"min_version_code":7}""")
+        }
+
+        val rejected = NabdbotApi.listConversations(baseUrl)
+        assertEquals(426, (rejected.exceptionOrNull() as BackendException).code)
+        assertTrue(ApiSecurityPolicy.hardUpgradeRequired)
+        assertEquals(7L, ApiSecurityPolicy.minimumVersionCode)
+        assertEquals(7L, persistedMinimum.get())
+
+        assertTrue(NabdbotApi.listMemories(baseUrl).isFailure)
+        assertTrue(NabdbotApi.deleteMemory(baseUrl, "memory-1").isFailure)
+        assertEquals(1, requestCount.get())
+    }
 
     private fun serve(socket: Socket) {
         socket.soTimeout = 5_000

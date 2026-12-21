@@ -110,6 +110,24 @@ private fun JSONObject.errorCode(): String? = runCatching {
     optJSONObject("error")?.optString("code")?.takeIf { it.isNotBlank() }
 }.getOrNull()
 
+private fun applyUpgradeResponse(body: String) {
+    val parsedMinimum = runCatching {
+        val json = JSONObject(body)
+        if (json.has("min_version_code")) json.getLong("min_version_code")
+        else json.optJSONObject("error")?.optLong("min_version_code", -1L)
+    }.getOrNull()?.takeIf { it > 0L }
+    val minimum = maxOf(
+        parsedMinimum ?: 0L,
+        com.amnabd.nabdbot.BuildConfig.VERSION_CODE.toLong() + 1L
+    )
+    ApiSecurityPolicy.minimumVersionCode = maxOf(
+        ApiSecurityPolicy.minimumVersionCode.takeIf { it != Long.MAX_VALUE } ?: 0L, minimum
+    )
+    ApiSecurityPolicy.hardUpgradeRequired = true
+    ApiSecurityPolicy.onHardUpgradeMinimum?.invoke(ApiSecurityPolicy.minimumVersionCode)
+    ApiSecurityPolicy.stateListener?.invoke()
+}
+
 /** Server-controlled messages are deliberately ignored so a malformed error cannot echo secrets. */
 private fun httpErrorMessage(code: Int, apiCode: String?): String = when (apiCode) {
     "OIDC_REDIRECT_URI_REJECTED", "OIDC_REDIRECT_MISMATCH" ->
@@ -148,6 +166,7 @@ private fun executeRequest(
     accept: String = "application/json",
     headers: Map<String, String> = emptyMap()
 ): String {
+    ApiSecurityPolicy.requireRequest(method, path, body)
     requireValidBaseUrl(baseUrl)
     val connection = URL("${normalizeBaseUrl(baseUrl)}$path").openConnection() as HttpURLConnection
     try {
@@ -155,6 +174,7 @@ private fun executeRequest(
         connection.connectTimeout = CONNECT_TIMEOUT_MS
         connection.readTimeout = READ_TIMEOUT_MS
         connection.setRequestProperty("Accept", accept)
+        connection.setRequestProperty("X-App-Version-Code", com.amnabd.nabdbot.BuildConfig.VERSION_CODE.toString())
         if (bearerToken.isNotBlank()) {
             connection.setRequestProperty("Authorization", "Bearer $bearerToken")
         }
@@ -172,6 +192,9 @@ private fun executeRequest(
             stream?.close()
         }
         if (status !in 200..299) {
+            if (status == 426) {
+                applyUpgradeResponse(response)
+            }
             val apiCode = runCatching { JSONObject(response).errorCode() }.getOrNull()
             throw BackendException(status, httpErrorMessage(status, apiCode), apiCode)
         }
@@ -288,6 +311,8 @@ object NabdbotApi {
         mode: String = "discussion"
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
+            if (mode == "execute" && !ApiSecurityPolicy.executeAllowed)
+                throw BackendException(0, "تنفيذ الأوامر متوقف مؤقتاً حتى تحديث بيان الأمان.")
             val body = JSONObject().put("title", "Nabdbot")
                 .put("default_mode", mode).toString()
             val json = JSONObject(
@@ -424,6 +449,8 @@ object NabdbotApi {
         decision: String
     ): Result<ApprovalDecisionReply> = withContext(Dispatchers.IO) {
         runCatching {
+            if (decision == "approve" && !ApiSecurityPolicy.executeAllowed)
+                throw BackendException(0, "الموافقة على التنفيذ متوقفة مؤقتاً حتى تحديث بيان الأمان.")
             require(approvalId.isNotBlank() && actionHash.matches(Regex("^[0-9a-f]{64}$")))
             val body = JSONObject().put("decision", decision).put("action_hash", actionHash).toString()
             val json = JSONObject(
@@ -518,6 +545,8 @@ object NabdbotApi {
         providerKey: String = ""
     ): Result<ChatReply> = withContext(Dispatchers.IO) {
         runCatching {
+            if (mode == "execute" && !ApiSecurityPolicy.executeAllowed)
+                throw BackendException(0, "تنفيذ الأوامر متوقف مؤقتاً حتى تحديث بيان الأمان.")
             if (conversationId.isBlank()) throw BackendException(0, "معرّف المحادثة فارغ.")
             val body = JSONObject().put("content", content).put("mode", mode).toString()
             val headers = providerKey.trim().takeIf { it.isNotEmpty() }
@@ -556,6 +585,8 @@ object NabdbotApi {
         providerKey: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
+            if (mode == "execute" && !ApiSecurityPolicy.executeAllowed)
+                throw BackendException(0, "تنفيذ الأوامر متوقف مؤقتاً حتى تحديث بيان الأمان.")
             if (conversationId.isBlank()) throw BackendException(0, "معرّف المحادثة فارغ.")
             val body = JSONObject().put("content", content).put("mode", mode)
                 .put("stream", true).toString()
@@ -731,11 +762,14 @@ object NabdbotApi {
             connection.connectTimeout = CONNECT_TIMEOUT_MS
             connection.readTimeout = READ_TIMEOUT_MS
             connection.setRequestProperty("Accept", "text/event-stream")
+            connection.setRequestProperty("X-App-Version-Code", com.amnabd.nabdbot.BuildConfig.VERSION_CODE.toString())
+            ApiSecurityPolicy.requireRequest("GET", "/v1/runs/${encodePath(runId)}/events")
             connection.setRequestProperty("X-SSE-Ticket", ticket)
             if (token.isNotBlank()) connection.setRequestProperty("Authorization", "Bearer $token")
             val status = connection.responseCode
             if (status !in 200..299) {
                 val errorBody = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                if (status == 426) applyUpgradeResponse(errorBody)
                 val apiCode = runCatching { JSONObject(errorBody).errorCode() }.getOrNull()
                 throw BackendException(status, httpErrorMessage(status, apiCode), apiCode)
             }

@@ -141,6 +141,7 @@ class AuthAndSessionsTimings(_StrictModel):
 class SecurityFloorTimings(_StrictModel):
     check_interval_hours: StrictInt = Field(ge=1, le=24)
     offline_grace_hours: StrictInt = Field(ge=1, le=24)
+    manifest_ttl_seconds: StrictInt = Field(ge=1, le=86_400)
 
 
 class RetentionTimings(_StrictModel):

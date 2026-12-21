@@ -33,6 +33,18 @@ def _clean_optional(value: str | None) -> str | None:
     return stripped or None
 
 
+def _parse_security_floor_ttl(value: str | None) -> int | None:
+    if value is None:
+        return None
+    raw = value.strip()
+    if not raw or not raw.isascii() or not raw.isdecimal():
+        raise ValueError("NABDBOT_SECURITY_FLOOR_TTL_SECONDS must be a bounded positive integer")
+    parsed = int(raw)
+    if not 1 <= parsed <= 86_400:
+        raise ValueError("NABDBOT_SECURITY_FLOOR_TTL_SECONDS must be between 1 and 86400")
+    return parsed
+
+
 def _parse_bool_flag(value: str | None) -> bool:
     if value is None:
         return False
@@ -115,6 +127,7 @@ class Settings:
     dev_user_id: str = DEFAULT_DEV_USER_ID
     app_env: str = "production"
     database_url: str | None = None
+    security_floor_admin_database_url: str | None = None
     oidc_issuer: str = DEFAULT_GOOGLE_ISSUER
     oidc_client_id: str | None = None
     oidc_client_secret: str | None = None
@@ -125,6 +138,10 @@ class Settings:
     jwt_secret: str | None = None
     jwt_issuer: str = "nabdbot-api"
     jwt_audience: str = "nabdbot-client"
+    security_floor_private_key: str | None = None
+    security_floor_key_id: str | None = None
+    security_floor_min_version_code: int | None = None
+    security_floor_manifest_ttl_seconds: int | None = None
     timings_path: Path = _repo_root() / "config" / "timings.json"
 
     def __post_init__(self) -> None:
@@ -132,6 +149,11 @@ class Settings:
         if normalized not in _ALLOWED_ENVS:
             raise ValueError("NABDBOT_ENV must be production, development, or test")
         object.__setattr__(self, "app_env", normalized)
+        ttl = self.security_floor_manifest_ttl_seconds
+        if ttl is not None and (
+            isinstance(ttl, bool) or not isinstance(ttl, int) or not 1 <= ttl <= 86_400
+        ):
+            raise ValueError("Security floor manifest TTL must be between 1 and 86400 seconds")
         if self.database_url:
             parsed = urlparse(self.database_url)
             if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
@@ -143,6 +165,7 @@ class Settings:
             return
         required = {
             "NABDBOT_DATABASE_URL": self.database_url,
+            "NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL": self.security_floor_admin_database_url,
             "NABDBOT_OIDC_CLIENT_ID": self.oidc_client_id,
             "NABDBOT_JWT_SECRET": self.jwt_secret,
             "NOMASK_API_KEY": self.nomask_api_key,
@@ -161,6 +184,7 @@ class Settings:
                 "NABDBOT_JWT_SECRET must be high-entropy and must not contain a placeholder"
             )
         validate_production_postgres_dsn(self.database_url)
+        validate_production_postgres_dsn(self.security_floor_admin_database_url)
         provider_url = urlparse(self.nomask_base_url)
         if provider_url.scheme != "https" or not provider_url.hostname:
             raise ValueError("NOMASK_BASE_URL must be an HTTPS URL in production")
@@ -174,6 +198,11 @@ class Settings:
                 raise ValueError(f"{name} must be an HTTPS URL")
         if self.oidc_issuer not in {"https://accounts.google.com", "accounts.google.com"}:
             raise ValueError("NABDBOT_OIDC_ISSUER must identify Google Accounts")
+        if not self.security_floor_private_key or not self.security_floor_key_id:
+            raise ValueError("NABDBOT_SECURITY_FLOOR_PRIVATE_KEY and NABDBOT_SECURITY_FLOOR_KEY_ID are required")
+        from app.core.security_floor import load_signer
+        load_signer(self.security_floor_private_key, self.security_floor_key_id,
+                    self.security_floor_min_version_code, production=True)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -197,6 +226,7 @@ class Settings:
             dev_user_id=_clean_optional(source.get("NABDBOT_DEV_USER_ID")) or DEFAULT_DEV_USER_ID,
             app_env=_clean_optional(source.get("NABDBOT_ENV")) or "production",
             database_url=_clean_optional(source.get("NABDBOT_DATABASE_URL")),
+            security_floor_admin_database_url=_clean_optional(source.get("NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL")),
             oidc_issuer=_clean_optional(source.get("NABDBOT_OIDC_ISSUER")) or DEFAULT_GOOGLE_ISSUER,
             oidc_client_id=_clean_optional(source.get("NABDBOT_OIDC_CLIENT_ID")),
             oidc_client_secret=_clean_optional(source.get("NABDBOT_OIDC_CLIENT_SECRET")),
@@ -210,5 +240,12 @@ class Settings:
             jwt_secret=_clean_optional(source.get("NABDBOT_JWT_SECRET")),
             jwt_issuer=_clean_optional(source.get("NABDBOT_JWT_ISSUER")) or "nabdbot-api",
             jwt_audience=_clean_optional(source.get("NABDBOT_JWT_AUDIENCE")) or "nabdbot-client",
+            security_floor_private_key=_clean_optional(source.get("NABDBOT_SECURITY_FLOOR_PRIVATE_KEY")),
+            security_floor_key_id=_clean_optional(source.get("NABDBOT_SECURITY_FLOOR_KEY_ID")),
+            security_floor_min_version_code=(int(source["NABDBOT_SECURITY_FLOOR_MIN_VERSION_CODE"])
+                if source.get("NABDBOT_SECURITY_FLOOR_MIN_VERSION_CODE", "").strip().isdigit() else None),
+            security_floor_manifest_ttl_seconds=_parse_security_floor_ttl(
+                source.get("NABDBOT_SECURITY_FLOOR_TTL_SECONDS")
+            ),
             timings_path=timings_path,
         )

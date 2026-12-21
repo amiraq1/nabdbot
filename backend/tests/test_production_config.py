@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import secrets
+import base64
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from fastapi import Request
 from fastapi.testclient import TestClient
@@ -16,13 +20,22 @@ from app.modules.store import InMemoryStore, PostgresConfigurationError, Postgre
 
 
 def _production_settings(**overrides: object) -> Settings:
+    ephemeral_key = Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.Raw,
+        serialization.PrivateFormat.Raw,
+        serialization.NoEncryption(),
+    )
     values: dict[str, object] = {
         "app_env": "production",
         "database_url": "postgresql://nabdbot_test_app:placeholder@127.0.0.1/nabdbot_test?sslmode=verify-full",
+        "security_floor_admin_database_url": "postgresql://nabdbot_test_admin:placeholder@127.0.0.1/nabdbot_test?sslmode=verify-full",
         "oidc_client_id": "production-test-client",
         "oidc_redirect_uris": ("com.nabdbot.app:/oauth2redirect",),
         "jwt_secret": secrets.token_urlsafe(48),
         "nomask_api_key": "test-only-provider-key",
+        "security_floor_private_key": base64.urlsafe_b64encode(ephemeral_key).decode().rstrip("="),
+        "security_floor_key_id": "config-validation",
+        "security_floor_min_version_code": 1,
     }
     values.update(overrides)
     return Settings(**values)  # type: ignore[arg-type]
@@ -145,3 +158,18 @@ def test_production_rejects_placeholder_jwt_secrets(placeholder: str) -> None:
 def test_production_accepts_high_entropy_random_jwt_secret() -> None:
     settings = _production_settings(jwt_secret=secrets.token_urlsafe(48))
     settings.validate_production()
+
+
+def test_security_floor_manifest_ttl_env_override_is_bounded_and_fail_closed() -> None:
+    assert Settings.from_env({}).security_floor_manifest_ttl_seconds is None
+    for value in ("1", "86400"):
+        assert Settings.from_env({"NABDBOT_SECURITY_FLOOR_TTL_SECONDS": value}).security_floor_manifest_ttl_seconds == int(value)
+    for value in ("", "0", "-1", "+1", "86401", "one", "١"):
+        with pytest.raises(ValueError, match="TTL"):
+            Settings.from_env({"NABDBOT_SECURITY_FLOOR_TTL_SECONDS": value})
+
+
+@pytest.mark.parametrize("value", [0, -1, 86401, True])
+def test_security_floor_manifest_ttl_direct_config_fails_closed(value: object) -> None:
+    with pytest.raises(ValueError, match="TTL"):
+        Settings(security_floor_manifest_ttl_seconds=value)  # type: ignore[arg-type]

@@ -58,7 +58,8 @@
   },
   "security_floor": {
     "check_interval_hours": 6,
-    "offline_grace_hours": 24
+    "offline_grace_hours": 24,
+    "manifest_ttl_seconds": 86400
   },
   "retention": {
     "run_events_days": 7,

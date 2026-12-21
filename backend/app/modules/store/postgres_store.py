@@ -5,11 +5,14 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import json
 import secrets
 from typing import Any, Iterator
 import uuid
 
 from app.core.config import Settings, validate_production_postgres_dsn
+from app.core.security_floor import canonical_payload, canonical_valid_until, create_envelope
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from .memory_store import (
     ConversationRecord,
     MemoryRecord,
@@ -55,6 +58,10 @@ class PostgresStore:
     def from_settings(cls, settings: Settings) -> "PostgresStore":
         return cls(settings.database_url, require_tls=settings.app_env == "production")
 
+    @classmethod
+    def admin_from_settings(cls, settings: Settings) -> "PostgresStore":
+        return cls(settings.security_floor_admin_database_url, require_tls=True)
+
     def enforce_production_tls(self) -> None:
         """Validate the actual store DSN and keep future connections TLS-only."""
         try:
@@ -97,7 +104,8 @@ class PostgresStore:
                                login.rolcreatedb, login.rolcreaterole,
                                app.rolcanlogin, app.rolsuper, app.rolbypassrls,
                                pg_has_role(session_user, 'nabdbot_app', 'member'),
-                               pg_has_role(session_user, 'nabdbot_owner', 'member')
+                               pg_has_role(session_user, 'nabdbot_owner', 'member'),
+                               pg_has_role(session_user, 'nabdbot_admin', 'member')
                         FROM pg_catalog.pg_roles AS login
                         CROSS JOIN pg_catalog.pg_roles AS app
                         WHERE login.rolname = session_user AND app.rolname = 'nabdbot_app'
@@ -109,7 +117,7 @@ class PostgresStore:
                     if (
                         row[1] or row[2] or row[3] or row[4]
                         or row[5] or row[6] or row[7]
-                        or not row[8] or row[9]
+                        or not row[8] or row[9] or row[10]
                     ):
                         raise PostgresConfigurationError(
                             "Database login must be a non-privileged member of nabdbot_app, "
@@ -123,6 +131,98 @@ class PostgresStore:
             raise
         except Exception as exc:
             raise PostgresConfigurationError("PostgreSQL role validation failed") from exc
+
+    def get_security_floor_state(self) -> dict[str, Any]:
+        """Read the singleton floor using the least-privileged API database role."""
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT seq, min_version_code, valid_until, key_id, payload, signature FROM public.security_floor_state WHERE singleton = TRUE"
+            ).fetchone()
+        if row is None:
+            raise PostgresConfigurationError("Security floor state is unavailable")
+        seq = int(row[0])
+        min_version_code = int(row[1])
+        valid_until_column = row[2]
+        key_id = row[3]
+        payload = row[4]
+        signature = row[5]
+        try:
+            payload_fields = json.loads(payload)
+            if not isinstance(payload_fields, dict):
+                raise ValueError("payload must be an object")
+            valid_until_text = payload_fields.get("valid_until")
+            if not isinstance(valid_until_text, str):
+                raise ValueError("payload valid_until must be a string")
+            if payload != canonical_payload(
+                key_id=key_id,
+                min_version_code=min_version_code,
+                seq=seq,
+                valid_until=valid_until_text,
+            ):
+                raise ValueError("payload does not mirror persisted fields")
+            if not isinstance(valid_until_column, datetime) or valid_until_column.utcoffset() is None:
+                raise ValueError("persisted valid_until must be timezone-aware")
+            payload_expiry = datetime.fromisoformat(valid_until_text.replace("Z", "+00:00"))
+            if payload_expiry.tzinfo is None or payload_expiry.astimezone(timezone.utc) != valid_until_column.astimezone(timezone.utc):
+                raise ValueError("payload and timestamp valid_until values differ")
+        except (TypeError, ValueError) as exc:
+            raise PostgresConfigurationError(
+                "Security floor state does not match its signed payload"
+            ) from exc
+        return {"seq": seq, "min_version_code": min_version_code,
+                "valid_until": valid_until_text, "key_id": key_id,
+                "payload": payload, "signature": signature}
+
+    def publish_security_floor(self, *, signer: Ed25519PrivateKey, key_id: str,
+                               min_version_code: int, valid_until: datetime) -> dict[str, Any]:
+        """Sign and atomically publish the next singleton sequence as nabdbot_admin."""
+        with self._connect() as conn:
+            with conn.transaction():
+                row = conn.execute("""
+                    SELECT login.rolname, login.rolsuper, login.rolbypassrls,
+                           login.rolcreatedb, login.rolcreaterole,
+                           pg_has_role(session_user, 'nabdbot_admin', 'member'),
+                           pg_has_role(session_user, 'nabdbot_owner', 'member')
+                    FROM pg_catalog.pg_roles AS login WHERE login.rolname = session_user
+                """).fetchone()
+                if row is None or row[1] or row[2] or row[3] or row[4] or not row[5] or row[6]:
+                    raise PostgresConfigurationError(
+                        "Floor publisher login must be a non-privileged member of nabdbot_admin"
+                    )
+                conn.execute("SET LOCAL ROLE nabdbot_admin")
+                if conn.execute("SELECT current_user").fetchone()[0] != "nabdbot_admin":
+                    raise PostgresConfigurationError("Could not assume nabdbot_admin role")
+                conn.execute("SELECT pg_advisory_xact_lock(hashtext('nabdbot_security_floor'))")
+                existing = conn.execute(
+                    "SELECT seq, min_version_code FROM public.security_floor_state WHERE singleton = TRUE FOR UPDATE"
+                ).fetchone()
+                if existing and min_version_code < int(existing[1]):
+                    raise PostgresConfigurationError(
+                        "Security floor minimum version cannot decrease"
+                    )
+                seq = int(existing[0]) + 1 if existing else 1
+                valid_until_text = canonical_valid_until(valid_until)
+                valid_until_timestamp = datetime.fromisoformat(valid_until_text.replace("Z", "+00:00"))
+                envelope = create_envelope(
+                    signer=signer, key_id=key_id, min_version_code=min_version_code,
+                    seq=seq, valid_until=valid_until_text,
+                )
+                values = (seq, min_version_code, valid_until_timestamp, key_id,
+                          envelope["payload"], envelope["signature"])
+                if existing:
+                    conn.execute("""
+                        UPDATE public.security_floor_state SET seq = %s,
+                            min_version_code = %s, valid_until = %s, key_id = %s,
+                            payload = %s, signature = %s, updated_at = now()
+                        WHERE singleton = TRUE
+                    """, values)
+                else:
+                    conn.execute("""
+                        INSERT INTO public.security_floor_state
+                            (singleton, seq, min_version_code, valid_until, key_id, payload, signature, updated_at)
+                        VALUES (TRUE, %s, %s, %s, %s, %s, %s, now())
+                    """, values)
+        return envelope
 
     def is_session_active(self, *, user_id: str, session_id: str) -> bool:
         with self._transaction(user_id=user_id) as conn:
