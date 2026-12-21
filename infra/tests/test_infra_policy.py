@@ -180,7 +180,9 @@ def test_runtime_role_membership_sql_only_grants_each_service_its_one_role() -> 
 def test_migration_runner_tracks_applied_files_and_repeats_role_provisioning() -> None:
     script = (ROOT / "infra" / "scripts" / "apply_migrations.sh").read_text(encoding="utf-8")
     assert "CREATE TABLE IF NOT EXISTS public.nabdbot_schema_migrations" in script
-    assert "WHERE migration_name = :'migration_name'" in script
+    assert "*[!a-zA-Z0-9_.-]*" in script
+    assert "WHERE migration_name = '$migration_name'" in script
+    assert "VALUES ('$migration_name')" in script
     assert "INSERT INTO public.nabdbot_schema_migrations" in script
     assert "Skipping already-applied migration" in script
     assert "sed -e '/^BEGIN;$/d' -e '/^COMMIT;$/d'" in script

@@ -34,10 +34,16 @@ found_roles_migration=0
 for sql_file in "$MIGRATIONS_DIR"/*.sql; do
   [ -f "$sql_file" ] || continue
   migration_name=${sql_file##*/}
+  case "$migration_name" in
+    *[!a-zA-Z0-9_.-]*|'')
+      echo "Invalid migration filename: $migration_name" >&2
+      exit 2
+      ;;
+  esac
   migration_applied=$(
     "$PSQL" "$MIGRATION_DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 \
-      --set="migration_name=$migration_name" --tuples-only --no-align --quiet \
-      --command="SELECT EXISTS (SELECT 1 FROM public.nabdbot_schema_migrations WHERE migration_name = :'migration_name');"
+      --tuples-only --no-align --quiet \
+      --command="SELECT EXISTS (SELECT 1 FROM public.nabdbot_schema_migrations WHERE migration_name = '$migration_name');"
   )
 
   if [ "$migration_applied" = "t" ]; then
@@ -49,11 +55,11 @@ for sql_file in "$MIGRATIONS_DIR"/*.sql; do
       # Fold each file and its ledger insert into one transaction to avoid a replay gap.
       sed -e '/^BEGIN;$/d' -e '/^COMMIT;$/d' "$sql_file"
       printf 'RESET ROLE;\n'
-      printf '%s\n' "INSERT INTO public.nabdbot_schema_migrations (migration_name) VALUES (:'migration_name');"
+      printf '%s\n' "INSERT INTO public.nabdbot_schema_migrations (migration_name) VALUES ('$migration_name');"
       printf 'COMMIT;\n'
     } > "$migration_sql_tmp"
     "$PSQL" "$MIGRATION_DATABASE_URL" --no-psqlrc --set=ON_ERROR_STOP=1 \
-      --set="migration_name=$migration_name" --file="$migration_sql_tmp"
+      --file="$migration_sql_tmp"
   fi
 
   if [ "$migration_name" = "0001_roles.sql" ]; then
