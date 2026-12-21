@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import secrets
+import threading
 from typing import Any, Iterator
 import uuid
 
@@ -41,7 +42,7 @@ class SessionLimitError(ValueError):
 
 
 class PostgresStore:
-    """One short connection/transaction per repository operation; never uses owner credentials."""
+    """Bounded pooled connections; each repository operation uses its own transaction."""
 
     def __init__(
         self,
@@ -49,10 +50,18 @@ class PostgresStore:
         *,
         connect_timeout: int = 5,
         require_tls: bool = False,
+        pool_min_size: int = 1,
+        pool_max_size: int = 10,
     ) -> None:
+        if pool_min_size < 0 or pool_max_size < 1 or pool_min_size > pool_max_size:
+            raise ValueError("Invalid PostgreSQL pool size bounds")
         self.database_url = database_url
         self.connect_timeout = connect_timeout
         self._require_tls = require_tls
+        self._pool_min_size = pool_min_size
+        self._pool_max_size = pool_max_size
+        self._pool_lock = threading.RLock()
+        self._pool: Any | None = None
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "PostgresStore":
@@ -70,20 +79,47 @@ class PostgresStore:
             raise PostgresConfigurationError(str(exc)) from exc
         self._require_tls = True
 
-    def _connect(self):
+    def open(self) -> None:
+        """Open the pool at application startup; safe to call repeatedly."""
         if self._require_tls:
             self.enforce_production_tls()
         if not self.database_url:
             raise PostgresConfigurationError("NABDBOT_DATABASE_URL is required")
         try:
-            import psycopg
+            from psycopg_pool import ConnectionPool
         except ImportError as exc:  # pragma: no cover - requirements install gate
-            raise PostgresConfigurationError("psycopg is required for PostgreSQL mode") from exc
-        return psycopg.connect(self.database_url, connect_timeout=self.connect_timeout)
+            raise PostgresConfigurationError(
+                "psycopg_pool is required for PostgreSQL mode"
+            ) from exc
+        with self._pool_lock:
+            if self._pool is not None and not self._pool.closed:
+                return
+            if self._pool is None or self._pool.closed:
+                self._pool = ConnectionPool(
+                    conninfo=self.database_url,
+                    min_size=self._pool_min_size,
+                    max_size=self._pool_max_size,
+                    timeout=self.connect_timeout,
+                    kwargs={"connect_timeout": self.connect_timeout},
+                    open=False,
+                )
+            self._pool.open(wait=True)
+
+    def close(self) -> None:
+        """Close all pooled connections during application shutdown."""
+        with self._pool_lock:
+            if self._pool is not None and not self._pool.closed:
+                self._pool.close()
+
+    def _connection(self):
+        if self._pool is None or self._pool.closed:
+            self.open()
+        assert self._pool is not None
+        return self._pool.connection(timeout=self.connect_timeout)
 
     @contextmanager
     def _transaction(self, *, user_id: str | None = None) -> Iterator[Any]:
-        with self._connect() as conn:
+        with self._connection() as conn:
             with conn.transaction():
                 conn.execute("SET LOCAL ROLE nabdbot_app")
                 if user_id is not None:
@@ -96,7 +132,7 @@ class PostgresStore:
     def verify_runtime_role(self) -> None:
         """Fail startup unless the login is non-privileged and can assume nabdbot_app."""
         try:
-            with self._connect() as conn:
+            with self._connection() as conn:
                 with conn.transaction():
                     cur = conn.execute(
                         """
@@ -176,7 +212,7 @@ class PostgresStore:
     def publish_security_floor(self, *, signer: Ed25519PrivateKey, key_id: str,
                                min_version_code: int, valid_until: datetime) -> dict[str, Any]:
         """Sign and atomically publish the next singleton sequence as nabdbot_admin."""
-        with self._connect() as conn:
+        with self._connection() as conn:
             with conn.transaction():
                 row = conn.execute("""
                     SELECT login.rolname, login.rolsuper, login.rolbypassrls,
@@ -412,6 +448,61 @@ class PostgresStore:
                 """,
                 (status, provider, model, error_code, finished, run_id, user_id),
             ).fetchone()
+        return self._run_record(row) if row else None
+
+    def finish_run(
+        self,
+        *,
+        user_id: str,
+        run_id: str,
+        status: str,
+        event_type: str,
+        payload: dict[str, Any],
+        provider: str | None = None,
+        model: str | None = None,
+        error_code: str | None = None,
+    ) -> RunRecord | None:
+        """Atomically persist a terminal run transition and its event."""
+        from psycopg.types.json import Jsonb
+
+        terminal_statuses = {"completed", "failed", "cancelled", "timed_out"}
+        with self._transaction(user_id=user_id) as conn:
+            row = conn.execute(
+                """
+                SELECT id, conversation_id, user_id, mode, status, provider, model,
+                       error_code, created_at, finished_at
+                FROM public.agent_runs
+                WHERE id = %s AND user_id = %s
+                FOR UPDATE
+                """,
+                (run_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            if row[4] in terminal_statuses:
+                return self._run_record(row)
+            row = conn.execute(
+                """
+                UPDATE public.agent_runs
+                SET status = %s,
+                    provider = COALESCE(%s, provider),
+                    model = COALESCE(%s, model),
+                    error_code = COALESCE(%s, error_code),
+                    finished_at = now()
+                WHERE id = %s AND user_id = %s
+                RETURNING id, conversation_id, user_id, mode, status, provider, model,
+                          error_code, created_at, finished_at
+                """,
+                (status, provider, model, error_code, run_id, user_id),
+            ).fetchone()
+            if row is not None:
+                conn.execute(
+                    """
+                    INSERT INTO public.run_events (run_id, user_id, event_type, payload)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (run_id, user_id, event_type, Jsonb(payload)),
+                )
         return self._run_record(row) if row else None
 
     def cancel_run(self, *, user_id: str, run_id: str) -> RunRecord | None:

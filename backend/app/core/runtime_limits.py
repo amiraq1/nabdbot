@@ -8,6 +8,7 @@ atomic store before scaling horizontally.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass
 import math
 import secrets
@@ -29,17 +30,22 @@ class RuntimeLimits:
     """Atomic in-process rate, active-run, and active-SSE accounting."""
 
     WINDOW_SECONDS = 60
+    MAX_RATE_KEYS = 4096
 
     def __init__(
         self,
         timings: TimingsConfig,
         *,
         clock: Callable[[], float] = time.monotonic,
+        max_rate_keys: int = MAX_RATE_KEYS,
     ) -> None:
+        if max_rate_keys < 1:
+            raise ValueError("max_rate_keys must be positive")
         self._timings = timings
         self._clock = clock
+        self._max_rate_keys = max_rate_keys
         self._lock = asyncio.Lock()
-        self._rate_counts: dict[tuple[RateClass, str, int], int] = {}
+        self._rate_counts: OrderedDict[tuple[RateClass, str, int], int] = OrderedDict()
         self._run_slots: dict[str, set[str]] = {}
         self._sse_slots: dict[str, set[str]] = {}
 
@@ -57,16 +63,20 @@ class RuntimeLimits:
             limit = self._timings.api_limits.auth_and_ticket_rate_limit_per_minute
         key = (rate_class, subject, window)
         async with self._lock:
-            count = self._rate_counts.get(key, 0)
+            # Monotonic time means expired windows remain at the LRU head;
+            # evict them without scanning the entire key set.
+            while self._rate_counts:
+                oldest = next(iter(self._rate_counts))
+                if oldest[2] >= window:
+                    break
+                self._rate_counts.popitem(last=False)
+            count = self._rate_counts.pop(key, 0)
             if count >= limit:
+                self._rate_counts[key] = count
                 return RateDecision(False, max(1, math.ceil(window_end - now)))
             self._rate_counts[key] = count + 1
-            if len(self._rate_counts) > 4096:
-                self._rate_counts = {
-                    item: value
-                    for item, value in self._rate_counts.items()
-                    if item[2] >= window - 1
-                }
+            if len(self._rate_counts) > self._max_rate_keys:
+                self._rate_counts.popitem(last=False)
             return RateDecision(True)
 
     async def acquire_run_slot(self, user_id: str) -> str | None:

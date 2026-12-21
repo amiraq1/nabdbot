@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import tracemalloc
 import time
 import unittest
 
@@ -54,6 +55,18 @@ class _BlockingGateway:
         )
 
 
+class _CrashingGateway:
+    async def generate_chat_reply(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        mode: str,
+        request_id: str | None = None,
+        provider_key: str | None = None,
+    ) -> GatewayResult:
+        raise RuntimeError("synthetic gateway runtime failure")
+
+
 class TestRuntimeLimitPrimitives(unittest.TestCase):
     def test_rate_window_boundary_and_parallel_admission(self) -> None:
         clock = _Clock()
@@ -79,6 +92,33 @@ class TestRuntimeLimitPrimitives(unittest.TestCase):
         self.assertEqual(allowed, 10)
         self.assertEqual(retry_after, 1)
         self.assertEqual(boundary_allowed, 1)
+
+    def test_rate_limiter_stays_bounded_and_fast_at_50000_distinct_keys(self) -> None:
+        timings = load_timings(TIMINGS_FILE)
+        clock = _Clock(59.0)
+        limits = RuntimeLimits(timings, clock=clock, max_rate_keys=4096)
+
+        async def exercise() -> tuple[int, int, float, int]:
+            tracemalloc.start()
+            baseline, _ = tracemalloc.get_traced_memory()
+            for index in range(50_000):
+                await limits.check_request_rate("general", f"client-{index}")
+            retained, peak = tracemalloc.get_traced_memory()
+            started = time.perf_counter()
+            for index in range(5_000):
+                await limits.check_request_rate("general", f"benchmark-{index}")
+            average_seconds = (time.perf_counter() - started) / 5_000
+            tracemalloc.stop()
+            self.assertEqual(len(limits._rate_counts), 4096)
+            clock.value = 119.0
+            await limits.check_request_rate("general", "after-expiry")
+            return retained - baseline, peak - baseline, average_seconds, len(limits._rate_counts)
+
+        retained_bytes, peak_bytes, average_seconds, expired_size = asyncio.run(exercise())
+        self.assertLess(retained_bytes, 2_000_000)
+        self.assertLess(peak_bytes, 8_000_000)
+        self.assertLess(average_seconds, 0.005)
+        self.assertEqual(expired_size, 1)
 
     def test_run_and_sse_slot_caps_are_atomic_and_release_is_idempotent(self) -> None:
         timings = load_timings(TIMINGS_FILE)
@@ -111,10 +151,11 @@ class TestRuntimeLimitPrimitives(unittest.TestCase):
 
 
 class TestRuntimeLimitAPI(unittest.TestCase):
-    def _settings(self) -> Settings:
+    def _settings(self, *, trusted_proxy_cidrs: tuple[str, ...] = ()) -> Settings:
         return Settings(
             dev_bearer_token="runtime-limit-test-token",
             app_env="test",
+            trusted_proxy_cidrs=trusted_proxy_cidrs,
             timings_path=TIMINGS_FILE,
         )
 
@@ -144,6 +185,117 @@ class TestRuntimeLimitAPI(unittest.TestCase):
             self.assertGreaterEqual(retry_after, 1)
             self.assertLessEqual(retry_after, 60)
             self.assertTrue(limited.headers.get("x-request-id"))
+        finally:
+            temp.cleanup()
+
+    def test_untrusted_forwarded_for_is_ignored_for_rate_limit_buckets(self) -> None:
+        temp = self._timings_file(auth_rate=3)
+        settings = self._settings(trusted_proxy_cidrs=("10.0.0.0/24",))
+        app = create_app(settings=settings, timings_path=Path(temp.name, "timings.json"))
+        try:
+            with TestClient(app, client=("192.0.2.20", 5000)) as client:
+                first_three = [
+                    client.post(
+                        "/v1/auth/refresh",
+                        json={},
+                        headers={"X-Forwarded-For": f"198.51.100.{10 + index}"},
+                    )
+                    for index in range(3)
+                ]
+                spoofed = client.post(
+                    "/v1/auth/refresh",
+                    json={},
+                    headers={"X-Forwarded-For": "198.51.100.99"},
+                )
+            self.assertTrue(all(response.status_code == 422 for response in first_three))
+            self.assertEqual(spoofed.status_code, 429)
+        finally:
+            temp.cleanup()
+
+    def test_trusted_proxy_forwarded_clients_receive_distinct_rate_buckets(self) -> None:
+        temp = self._timings_file(auth_rate=3)
+        settings = self._settings(trusted_proxy_cidrs=("10.0.0.0/24",))
+        app = create_app(settings=settings, timings_path=Path(temp.name, "timings.json"))
+        try:
+            with TestClient(app, client=("10.0.0.8", 5000)) as client:
+                first_client = [
+                    client.post(
+                        "/v1/auth/refresh",
+                        json={},
+                        headers={"X-Forwarded-For": "198.51.100.10"},
+                    )
+                    for _ in range(3)
+                ]
+                second_client = [
+                    client.post(
+                        "/v1/auth/refresh",
+                        json={},
+                        headers={"X-Forwarded-For": "198.51.100.11"},
+                    )
+                    for _ in range(3)
+                ]
+                repeated_client = client.post(
+                    "/v1/auth/refresh",
+                    json={},
+                    headers={"X-Forwarded-For": "198.51.100.10"},
+                )
+            self.assertTrue(all(response.status_code == 422 for response in first_client))
+            self.assertTrue(all(response.status_code == 422 for response in second_client))
+            self.assertEqual(repeated_client.status_code, 429)
+        finally:
+            temp.cleanup()
+
+    def test_forwarded_proxy_chain_uses_rightmost_untrusted_address(self) -> None:
+        temp = self._timings_file(auth_rate=3)
+        settings = self._settings(trusted_proxy_cidrs=("10.0.0.0/24",))
+        app = create_app(settings=settings, timings_path=Path(temp.name, "timings.json"))
+        try:
+            with TestClient(app, client=("10.0.0.8", 5000)) as client:
+                first_three = [
+                    client.post(
+                        "/v1/auth/refresh",
+                        json={},
+                        headers={
+                            "X-Forwarded-For": (
+                                f"198.51.100.{10 + index}, 10.0.0.5, 203.0.113.7"
+                            )
+                        },
+                    )
+                    for index in range(3)
+                ]
+                same_client = client.post(
+                    "/v1/auth/refresh",
+                    json={},
+                    headers={
+                        "X-Forwarded-For": "198.51.100.99, 10.0.0.5, 203.0.113.7"
+                    },
+                )
+            self.assertTrue(all(response.status_code == 422 for response in first_three))
+            self.assertEqual(same_client.status_code, 429)
+        finally:
+            temp.cleanup()
+
+    def test_malformed_forwarded_addresses_fall_back_to_peer_bucket(self) -> None:
+        temp = self._timings_file(auth_rate=3)
+        settings = self._settings(trusted_proxy_cidrs=("10.0.0.0/24",))
+        app = create_app(settings=settings, timings_path=Path(temp.name, "timings.json"))
+        try:
+            with TestClient(app, client=("10.0.0.8", 5000)) as client:
+                invalid_headers = [
+                    client.post(
+                        "/v1/auth/refresh",
+                        json={},
+                        headers={"X-Forwarded-For": value},
+                    )
+                    for value in ("not-an-ip", "198.51.100.1, invalid", "unknown")
+                ]
+                fourth_request = client.post(
+                    "/v1/auth/refresh",
+                    json={},
+                    headers={"X-Forwarded-For": "still-not-an-ip"},
+                )
+            self.assertTrue(all(response.status_code == 422 for response in invalid_headers))
+            self.assertEqual(fourth_request.status_code, 429)
         finally:
             temp.cleanup()
 
@@ -203,6 +355,111 @@ class TestRuntimeLimitAPI(unittest.TestCase):
         finally:
             gateway.release.set()
             temp.cleanup()
+
+    def test_stream_run_timeout_terminalizes_run_and_releases_slot(self) -> None:
+        gateway = _BlockingGateway()
+        store = InMemoryStore()
+        app = create_app(settings=self._settings(), store=store, gateway=gateway)
+        headers = {"Authorization": "Bearer runtime-limit-test-token"}
+        user_id = self._settings().dev_user_id
+        try:
+            with TestClient(app) as client:
+                app.state.timings = app.state.timings.model_copy(
+                    update={
+                        "agent_run": app.state.timings.agent_run.model_copy(
+                            update={"execution_timeout_seconds": 0.05}
+                        )
+                    }
+                )
+                conversation_id = client.post(
+                    "/v1/conversations", json={"title": "timeout"}, headers=headers
+                ).json()["id"]
+                response = client.post(
+                    f"/v1/conversations/{conversation_id}/messages",
+                    json={"content": "wait forever", "stream": True},
+                    headers=headers,
+                )
+                self.assertEqual(response.status_code, 201)
+                run_id = response.json()["run"]["id"]
+                self.assertTrue(gateway.started.wait(timeout=2))
+                deadline = time.monotonic() + 2
+                run = store.get_run(user_id=user_id, run_id=run_id)
+                while run is not None and run.status == "running" and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    run = store.get_run(user_id=user_id, run_id=run_id)
+                self.assertIsNotNone(run)
+                self.assertEqual(run.status, "timed_out")
+                self.assertEqual(run.error_code, "RUN_EXECUTION_TIMEOUT")
+                deadline = time.monotonic() + 1
+                while user_id in app.state.runtime_limits._run_slots and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertNotIn(user_id, app.state.runtime_limits._run_slots)
+        finally:
+            gateway.release.set()
+
+    def test_non_stream_run_timeout_returns_504_and_releases_slot(self) -> None:
+        gateway = _BlockingGateway()
+        store = InMemoryStore()
+        app = create_app(settings=self._settings(), store=store, gateway=gateway)
+        headers = {"Authorization": "Bearer runtime-limit-test-token"}
+        user_id = self._settings().dev_user_id
+        try:
+            with TestClient(app) as client:
+                app.state.timings = app.state.timings.model_copy(
+                    update={
+                        "agent_run": app.state.timings.agent_run.model_copy(
+                            update={"execution_timeout_seconds": 0.05}
+                        )
+                    }
+                )
+                conversation_id = client.post(
+                    "/v1/conversations", json={"title": "timeout"}, headers=headers
+                ).json()["id"]
+                response = client.post(
+                    f"/v1/conversations/{conversation_id}/messages",
+                    json={"content": "wait forever", "stream": False},
+                    headers=headers,
+                )
+                gateway.release.set()
+                self.assertEqual(response.status_code, 504)
+                self.assertEqual(response.json()["error"]["code"], "RUN_EXECUTION_TIMEOUT")
+                run_id = next(reversed(store._runs))
+                run = store.get_run(user_id=user_id, run_id=run_id)
+                self.assertIsNotNone(run)
+                self.assertEqual(run.status, "timed_out")
+                self.assertEqual(run.error_code, "RUN_EXECUTION_TIMEOUT")
+                self.assertNotIn(user_id, app.state.runtime_limits._run_slots)
+        finally:
+            gateway.release.set()
+
+    def test_stream_runtime_exception_finalizes_run_and_releases_slot(self) -> None:
+        store = InMemoryStore()
+        app = create_app(settings=self._settings(), store=store, gateway=_CrashingGateway())
+        headers = {"Authorization": "Bearer runtime-limit-test-token"}
+        user_id = self._settings().dev_user_id
+        with TestClient(app) as client:
+            conversation_id = client.post(
+                "/v1/conversations", json={"title": "runtime error"}, headers=headers
+            ).json()["id"]
+            response = client.post(
+                f"/v1/conversations/{conversation_id}/messages",
+                json={"content": "trigger failure", "stream": True},
+                headers=headers,
+            )
+            self.assertEqual(response.status_code, 201)
+            run_id = response.json()["run"]["id"]
+            deadline = time.monotonic() + 2
+            run = store.get_run(user_id=user_id, run_id=run_id)
+            while run is not None and run.status == "running" and time.monotonic() < deadline:
+                time.sleep(0.01)
+                run = store.get_run(user_id=user_id, run_id=run_id)
+            self.assertIsNotNone(run)
+            self.assertEqual(run.status, "failed")
+            self.assertEqual(run.error_code, "RUN_EXECUTION_ERROR")
+            deadline = time.monotonic() + 1
+            while user_id in app.state.runtime_limits._run_slots and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertNotIn(user_id, app.state.runtime_limits._run_slots)
 
     def test_sse_slot_limit_returns_retry_after_and_terminal_stream_releases_slot(self) -> None:
         store = InMemoryStore()

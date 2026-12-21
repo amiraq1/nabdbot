@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ipaddress
 import math
 import os
 from pathlib import Path
@@ -55,6 +56,24 @@ def _parse_redirect_uris(value: str | None) -> tuple[str, ...]:
     if value is None:
         return ()
     return tuple(dict.fromkeys(item.strip() for item in value.split(",") if item.strip()))
+
+
+def _parse_trusted_proxy_cidrs(value: str | None) -> tuple[str, ...]:
+    if value is None or not value.strip():
+        return ()
+    networks: list[str] = []
+    for item in value.split(","):
+        raw = item.strip()
+        if not raw:
+            continue
+        try:
+            network = ipaddress.ip_network(raw, strict=False)
+        except ValueError as exc:
+            raise ValueError("NABDBOT_TRUSTED_PROXY_CIDRS must contain valid IP networks") from exc
+        normalized = str(network)
+        if normalized not in networks:
+            networks.append(normalized)
+    return tuple(networks)
 
 
 _PRODUCTION_POSTGRES_SSLMODES = frozenset({"require", "verify-ca", "verify-full"})
@@ -142,6 +161,7 @@ class Settings:
     security_floor_key_id: str | None = None
     security_floor_min_version_code: int | None = None
     security_floor_manifest_ttl_seconds: int | None = None
+    trusted_proxy_cidrs: tuple[str, ...] = ()
     timings_path: Path = _repo_root() / "config" / "timings.json"
 
     def __post_init__(self) -> None:
@@ -158,6 +178,11 @@ class Settings:
             parsed = urlparse(self.database_url)
             if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
                 raise ValueError("NABDBOT_DATABASE_URL must be a PostgreSQL DSN")
+        object.__setattr__(
+            self,
+            "trusted_proxy_cidrs",
+            _parse_trusted_proxy_cidrs(",".join(self.trusted_proxy_cidrs)),
+        )
 
     def validate_production(self) -> None:
         """Fail startup unless production has its required database/auth/provider config."""
@@ -246,6 +271,9 @@ class Settings:
                 if source.get("NABDBOT_SECURITY_FLOOR_MIN_VERSION_CODE", "").strip().isdigit() else None),
             security_floor_manifest_ttl_seconds=_parse_security_floor_ttl(
                 source.get("NABDBOT_SECURITY_FLOOR_TTL_SECONDS")
+            ),
+            trusted_proxy_cidrs=_parse_trusted_proxy_cidrs(
+                source.get("NABDBOT_TRUSTED_PROXY_CIDRS")
             ),
             timings_path=timings_path,
         )
