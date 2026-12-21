@@ -5,12 +5,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import json
 import secrets
 from typing import Any, Iterator
 import uuid
 
 from app.core.config import Settings, validate_production_postgres_dsn
-from app.core.security_floor import canonical_valid_until, create_envelope
+from app.core.security_floor import canonical_payload, canonical_valid_until, create_envelope
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from .memory_store import (
     ConversationRecord,
@@ -139,8 +140,38 @@ class PostgresStore:
             ).fetchone()
         if row is None:
             raise PostgresConfigurationError("Security floor state is unavailable")
-        return {"seq": int(row[0]), "min_version_code": int(row[1]), "valid_until": row[2],
-                "key_id": row[3], "payload": row[4], "signature": row[5]}
+        seq = int(row[0])
+        min_version_code = int(row[1])
+        valid_until_column = row[2]
+        key_id = row[3]
+        payload = row[4]
+        signature = row[5]
+        try:
+            payload_fields = json.loads(payload)
+            if not isinstance(payload_fields, dict):
+                raise ValueError("payload must be an object")
+            valid_until_text = payload_fields.get("valid_until")
+            if not isinstance(valid_until_text, str):
+                raise ValueError("payload valid_until must be a string")
+            if payload != canonical_payload(
+                key_id=key_id,
+                min_version_code=min_version_code,
+                seq=seq,
+                valid_until=valid_until_text,
+            ):
+                raise ValueError("payload does not mirror persisted fields")
+            if not isinstance(valid_until_column, datetime) or valid_until_column.utcoffset() is None:
+                raise ValueError("persisted valid_until must be timezone-aware")
+            payload_expiry = datetime.fromisoformat(valid_until_text.replace("Z", "+00:00"))
+            if payload_expiry.tzinfo is None or payload_expiry.astimezone(timezone.utc) != valid_until_column.astimezone(timezone.utc):
+                raise ValueError("payload and timestamp valid_until values differ")
+        except (TypeError, ValueError) as exc:
+            raise PostgresConfigurationError(
+                "Security floor state does not match its signed payload"
+            ) from exc
+        return {"seq": seq, "min_version_code": min_version_code,
+                "valid_until": valid_until_text, "key_id": key_id,
+                "payload": payload, "signature": signature}
 
     def publish_security_floor(self, *, signer: Ed25519PrivateKey, key_id: str,
                                min_version_code: int, valid_until: datetime) -> dict[str, Any]:
@@ -171,11 +202,12 @@ class PostgresStore:
                     )
                 seq = int(existing[0]) + 1 if existing else 1
                 valid_until_text = canonical_valid_until(valid_until)
+                valid_until_timestamp = datetime.fromisoformat(valid_until_text.replace("Z", "+00:00"))
                 envelope = create_envelope(
                     signer=signer, key_id=key_id, min_version_code=min_version_code,
                     seq=seq, valid_until=valid_until_text,
                 )
-                values = (seq, min_version_code, valid_until_text, key_id,
+                values = (seq, min_version_code, valid_until_timestamp, key_id,
                           envelope["payload"], envelope["signature"])
                 if existing:
                     conn.execute("""

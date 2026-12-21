@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS public.security_floor_state (
     singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
     seq BIGINT NOT NULL CHECK (seq > 0),
     min_version_code INTEGER NOT NULL CHECK (min_version_code > 0),
-    valid_until TEXT NOT NULL,
+    valid_until TIMESTAMPTZ NOT NULL,
     key_id TEXT NOT NULL,
     payload TEXT NOT NULL,
     signature TEXT NOT NULL,

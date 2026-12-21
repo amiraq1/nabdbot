@@ -48,6 +48,13 @@ def test_floor_endpoint_and_shared_golden_vector() -> None:
         key_id=result.json()["key_id"], min_version_code=result.json()["min_version_code"],
         seq=result.json()["seq"], valid_until=result.json()["valid_until"],
     )
+    payload_fields = json.loads(result.json()["payload"])
+    assert payload_fields == {
+        "key_id": result.json()["key_id"],
+        "min_version_code": result.json()["min_version_code"],
+        "seq": result.json()["seq"],
+        "valid_until": result.json()["valid_until"],
+    }
     path = ROOT / "android/app/src/test/resources/security_floor_golden.json"
     floor = json.loads(path.read_text(encoding="utf-8"))
     public = base64.urlsafe_b64decode(str(floor["test_public_key"]) + "==")
