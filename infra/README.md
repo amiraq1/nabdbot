@@ -1,29 +1,101 @@
-# `infra/` — البنية التحتية والشبكة المعزولة وقاعدة البيانات
+# Production infrastructure stack
 
-**الحالة:** المرحلة 0 — وثيقة حدود ومسؤوليات فقط (لا توجد ملفات نشر/حاويات تطبيقية بعد، وبانتظار إغلاق [`ADR-007`](../docs/adr/ADR-007-cloud-host-sizing.md)).  
-**المرجع:** [`docs/PRD-v1.3.md`](../docs/PRD-v1.3.md) (الأقسام `3`, `5`, `6.1`, `6.3`, `6.5`, `7`, `8`, `13.1`)
+**Release status: NO-GO.** Do not deploy the production stack until both [ADR-007](../docs/adr/ADR-007-cloud-host-sizing.md) and [ADR-008](../docs/adr/ADR-008-free-ai-providers.md) are closed and the direct-egress follow-up below is resolved. PR #8 provides a deployable Compose baseline and CI validation; it is not production approval.
 
----
+This setup uses [Docker Compose](./docker-compose.yml), digest-pinned application and service images, a Caddy HTTPS reverse proxy, a TLS-only PostgreSQL connection, isolated service networks, and dedicated runtime login principals. All secrets in examples are placeholders. The included generator creates local-only smoke-test values and must never be used to provision production credentials.
 
-## 1. المسؤوليات (`Responsibilities`)
-- **البوابة العكسية (`proxy/` — Caddy/Nginx):** إنهاء `TLS 1.2+` (ويفضل `1.3`)، فرض حدود المعدل (`60 req/min` عام، `10 req/min` للمصادقة والتذاكر)، وحد حجم جسم JSON (`64KB`)، ومنع تسجيل الترويسات الحساسة والرموز وتذاكر `X-SSE-Ticket` (`SEC-14`, `TC-SEC-07`).
-- **وكيل الخروج الشبكي (`egress/` — Egress Proxy):** نقطة الخروج الوحيدة للويب (`web_fetch` و`browser_read`) مع عزل DNS، والسماح فقط بـ `http/https` والمنفذين `80/443`، وحظر `IPv4-mapped IPv6` وتمثيلات IP البديلة و`IDN` الملتبسة والنطاقات الخاصة وMetadata (`169.254.169.254`)، وإعادة فحص كل Redirect (بحد `3`) مع `Socket Pinning`، وفحص `TLS/Host/SNI`، وفحص MIME وحد `2MB` قبل وبعد فك الضغط بنسبة قصوى `10:1`، ومهلة `15s` (`SEC-03`).
-- **تهيئة قاعدة البيانات (`postgres/`):** فصل الأدوار الصارم:
-  - `db_owner`: مالك الجداول وهجرات Alembic فقط.
-  - `app_user`: دور وقت التشغيل لـ `api` و`worker` (بلا `SUPERUSER` أو `BYPASSRLS` أو `CREATEROLE` أو ملكية الجداول، وبصلاحية `INSERT` فقط دون `UPDATE/DELETE/TRUNCATE` على `audit_log`).
-  - `admin_role`: لتعديل جدولي `tools` و`security_floor_state` فقط.
-  - `audit_reader` و`audit_admin`: لقراءة التدقيق وإدارة التقسيمات والأرشفة، مع تهيئة التصدير الدوري لوجهة تخزين مستقلة (Append/WORM).
-- **تنسيق الشبكات والنشر (`compose/`):** عزل شبكي داخلي (`Default Deny Outbound`) لخدمات `api` و`worker` و`playwright`، وتشغيل اختبارات التكامل مقابل PostgreSQL حقيقي (بلا SQLite)، ضمن مواصفات الخادم المعتمدة بعد إغلاق `ADR-007` (الحد الأدنى الموصى به `2 vCPU / 2–4GB RAM`؛ استضافة `0.5 vCPU / 512MB` مرفوضة).
+## Network layout and current Release No-Go
 
-## 2. الحدود المعمارية المخططة (`Module Boundaries`)
-- `proxy/` — إعدادات `Caddy`/`Nginx` (TLS، حدود المعدل والحجم، تنقيح السجلات).
-- `egress/` — خدمة `Egress Proxy` ومحلل DNS المعزول كلياً عن الشبكات الداخلية والإدارية.
-- `postgres/` — نصوص التهيئة الأولى للأدوار والصلاحيات وسياسات العزل والنسخ المستقل لـ `audit_log`.
-- `compose/` — تعريفات الشبكات المعزولة وعزل الموارد (`Playwright`: `60s / 512MB / 1 vCPU`).
+- `db_internal` is `internal: true` and contains only `postgres`, `migrate`, `backend`, and `worker`. PostgreSQL has no published host port.
+- `edge_net` is `internal: true` and contains only `proxy` and `backend`. The proxy is the only service publishing host ports.
+- `public_net` contains only `proxy`.
+- `egress_net` is the explicitly named ordinary bridge used by `backend` and `worker` for their current outbound HTTPS behavior.
 
-## 3. الممنوعات الصارمة (`Prohibitions`)
-- **ممنوع قطعياً** فتح خروج مباشر إلى الإنترنت (`Direct Egress`) من حاويات `api` أو `worker` أو `playwright` أو كشف خدمات الإدارة/البيانات على الشبكة العامة (`SEC-03`).
-- **ممنوع** مشاركة محلل DNS الخاص بـ `Egress Proxy` مع سجلات الشبكة الداخلية أو منحه وصولاً لشبكات الإدارة أو Metadata السحابية (`SEC-03`).
-- **ممنوع** منح `app_user` صلاحيات `SUPERUSER` أو `BYPASSRLS` أو `UPDATE/DELETE` على `audit_log` أو تعديل `tools`/`security_floor_state` (`SEC-01`, `SEC-05`).
-- **ممنوع** تخزين مفاتيح الإنتاج أو مفاتيح توقيع الإصدار/Ed25519 أو أسرار OAuth داخل مستودع Git أو صور الحاويات أو ملفات Compose النصية (`NFR-02`, `NFR-15`).
-- **ممنوع** نشر المكدس الكامل على استضافة `0.5 vCPU / 512MB` أو تجاوز `ADR-007` قبل التسمية والتحقق العملي.
+**Open Release No-Go / follow-up: PR #9.** The backend's OIDC and model-gateway clients set `trust_env=False`; the worker's `SafeEgressClient` uses direct `socket.create_connection`. Both therefore make direct HTTPS egress through `egress_net` today. This PR does not enforce an egress proxy or destination allowlist. PR #9 must move both clients behind a dedicated isolated egress proxy and verify destination enforcement before this release gate can be reconsidered.
+
+Caddy terminates public HTTPS and proxies only to `backend:8000`; it enforces a 64 KB request-body limit and standard response headers. Caddy obtains production certificates automatically for a publicly resolvable `PUBLIC_HOST`; `PUBLIC_HOST=localhost` uses Caddy's local development CA for the smoke test. Do not expose the internal Caddy CA as a production trust chain.
+
+## Database identities and TLS
+
+The authoritative authorization roles are the names in the live code and migrations: `nabdbot_owner`, `nabdbot_app`, `nabdbot_worker`, `nabdbot_audit`, and `nabdbot_admin`. Earlier PRD conceptual names map as follows: `db_owner` → `nabdbot_owner`, `app_user` → `nabdbot_app`, and `admin_role` → `nabdbot_admin`.
+
+The migration-defined role groups are `NOLOGIN`. The provisioning script creates non-privileged, `NOINHERIT` login principals and grants each only its matching role:
+
+| Login principal | Role assumed by live code | Use |
+| --- | --- | --- |
+| `nabdbot_app_login` | `nabdbot_app` | Backend primary `NABDBOT_DATABASE_URL` only |
+| `nabdbot_admin_login` | `nabdbot_admin` | Separate backend `NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL` only, for security-floor publishing/rotation |
+| `nabdbot_worker_login` | `nabdbot_worker` | Worker `NABDBOT_WORKER_DATABASE_URL` only |
+| `nabdbot_bootstrap` | PostgreSQL bootstrap superuser | Initialization and explicit migrations/role provisioning only; never a runtime identity |
+
+Backend app and admin DSNs are separate. Neither backend runtime nor worker uses `postgres`, `nabdbot_bootstrap`, or `nabdbot_owner` credentials. The backend's admin DSN is not used for ordinary application queries. Moving floor publishing into a standalone ops job remains an optional future hardening step; it is not a requirement for this PR.
+
+Compose DSNs require `sslmode=verify-full` and the mounted CA. The generated local PostgreSQL leaf certificate includes `DNS:postgres` so service-name verification succeeds. Production certificates and CA material must be issued and rotated by the deployment's secret/certificate manager; keep the CA private key outside the repository and container image. PostgreSQL uses TLS 1.2 or newer.
+
+## Local validation setup
+
+Docker Engine and the Compose plugin are prerequisites; this repository does not install them. From the repository root:
+
+```bash
+bash infra/scripts/generate_local_secrets.sh
+# Review infra/.env and replace placeholders only with real production-managed values for a real deployment.
+docker compose --env-file infra/.env -f infra/docker-compose.yml config
+
+docker compose --env-file infra/.env -f infra/docker-compose.yml up -d postgres
+# Run migrations and provision runtime login roles as an explicit ops action.
+docker compose --profile ops --env-file infra/.env -f infra/docker-compose.yml run --rm migrate
+# Then start the runtime and public proxy.
+docker compose --env-file infra/.env -f infra/docker-compose.yml up -d --build backend worker proxy
+```
+
+The generated local environment uses random local database/JWT/signing keys, a locally generated PostgreSQL CA and server certificate, placeholder OIDC/provider values, `PUBLIC_HOST=localhost`, and ports 8080/8443. It is for local smoke tests only. To remove the local stack and its database volume, run `docker compose --env-file infra/.env -f infra/docker-compose.yml down --volumes`; then deliberately remove `infra/.env` and `infra/secrets/` if they remain.
+
+`infra/.env.example` is a placeholder-only template. Do not copy it directly into a production deployment without replacing every placeholder and using production secret/certificate management. Do not commit `infra/.env`, `infra/secrets/`, database dumps, signing keys, certificates, or credentials.
+
+## Deployment and migration procedure
+
+1. Close ADR-007 and ADR-008, resolve the PR #9 direct-egress gap, and confirm the Release No-Go gates have been signed off.
+2. Select a supported host size and backup/restore target. Configure DNS for `PUBLIC_HOST`, allow inbound TCP 80/443 only to the proxy, and do not publish PostgreSQL or application ports.
+3. Provision production values in a secret manager: bootstrap password, three runtime role passwords, OIDC client settings/redirect allowlist, NoMask API key, high-entropy JWT secret, Ed25519 security-floor private key/key ID/minimum version, PostgreSQL CA/server certificate, and ACME contact. Never place production values in Git or image layers.
+4. Populate the deployment's environment file/secret injection and mount the PostgreSQL CA, server certificate, and key at the paths expected by Compose. Ensure the leaf certificate SAN covers `postgres` inside the Compose network.
+5. Review `docker compose config`; pull/build the intended images and record their digests. The base images are pinned by immutable digests in the Compose/Dockerfile definitions.
+6. Start PostgreSQL and wait for its health check. Run the migration job explicitly with `--profile ops`; it applies `0001_roles.sql`, provisions the three matching NOINHERIT login principals, then applies the remaining migrations in lexical order. The migration/bootstrap credentials are not passed to the runtime services.
+7. Start backend, worker, and proxy. Verify backend and database health, HTTPS certificate/domain, `/healthz`, and authenticated API behavior. Confirm the runtime role/TLS checks pass before opening traffic.
+8. Monitor PostgreSQL TLS, proxy certificate renewal, application logs, disk/backup status, failed login events, and direct egress until PR #9 is released. This stack's present direct HTTPS path remains a Release No-Go.
+
+The migration script is intentionally repeatable for already-applied migrations, but migrations that make incompatible data changes still require a reviewed backup and forward/rollback plan before execution. CI runs the migration job twice against its ephemeral PostgreSQL instance to exercise repeatability.
+
+## Credential and certificate rotation
+
+- Use the external secret manager as the production source of truth; do not run the local generator to rotate production values.
+- Rotate `nabdbot_app_login`, `nabdbot_admin_login`, and `nabdbot_worker_login` passwords independently. Update the matching DSN and secret value, restart/roll the corresponding service, and verify it reconnects and assumes only its intended role. Do not give the backend admin password to the worker or use the bootstrap credential as a runtime credential.
+- Rotate `nabdbot_bootstrap` separately under controlled maintenance. Restrict access to the migration/operations path and do not inject that password into backend or worker containers.
+- Rotate the security-floor signing key via the approved key lifecycle: publish the new key ID/public-key trust first, validate clients, then update the signing secret and retire the previous key only after the overlap window. Never write the private key to the repo, image, logs, or command-line arguments.
+- For PostgreSQL CA/server certificate rotation, deploy a CA bundle trusted by clients, issue a replacement certificate with `DNS:postgres`, reload/restart PostgreSQL under a change window, verify `sslmode=verify-full` from app/admin/worker sessions, then retire the prior CA.
+- Caddy manages public HTTPS certificates for the configured host. Preserve its persistent `caddy_data` volume and alert on renewal failures/expiry.
+
+## Backup, restore, and rollback
+
+Before production use, configure scheduled encrypted PostgreSQL backups or managed snapshots outside this repository, retention/immutability, off-host copies, and periodic restore drills. PostgreSQL volumes are persistent Docker volumes, not a backup. Encrypt dumps before they leave the trusted host and verify restore integrity in an isolated environment.
+
+For a manual custom-format dump, direct output to an encrypted backup target outside the checkout and do not use the app/worker DSNs:
+
+```bash
+umask 077
+mkdir -p /secure/backup-target
+# Use an approved backup identity and verified TLS DSN in production.
+pg_dump --format=custom --no-owner --dbname="$BACKUP_DATABASE_URL" \
+  --file="/secure/backup-target/nabdbot-$(date -u +%Y%m%dT%H%M%SZ).dump"
+```
+
+Before a schema migration, capture and verify a recoverable point-in-time backup. On a failed application release, roll backend/worker images and configuration back to the last known-good digests while keeping the current schema if it is backward compatible. Do not attempt automatic down-migrations. If data/schema rollback is required, restore the approved backup to a separate database, validate it, and perform a controlled cutover after incident approval. Preserve logs and the backup manifest for recovery review.
+
+## CI gates and image provenance
+
+CI performs structural policy checks, Python lint, shell syntax checks, Compose configuration validation, backend/worker image builds, an ephemeral TLS-enabled PostgreSQL smoke deployment, two migration runs, proxy HTTPS health/404 checks, and exact runtime role/TLS session checks. Trivy filesystem and image scans use the immutable `aquasecurity/trivy-action` commit for v0.35.0 and explicitly select Trivy v0.69.3. The [upstream incident notice](https://github.com/aquasecurity/trivy/discussions/10425) identified v0.69.4 and v0.69.5-v0.69.6 as affected and v0.69.3 or earlier as not affected; the [v0.35.0 release metadata](https://api.github.com/repos/aquasecurity/trivy-action/releases/tags/0.35.0) records the immutable release and its Trivy v0.69.3 update.
+
+Pinned upstream image-index digests were checked against the official [Python](https://hub.docker.com/v2/repositories/library/python/tags/3.12-slim), [PostgreSQL](https://hub.docker.com/v2/repositories/library/postgres/tags/16-alpine), and [Caddy](https://hub.docker.com/v2/repositories/library/caddy/tags/2) Docker Hub tag metadata. Image rebuilds should be reviewed as supply-chain updates, not automatic floating-tag changes.
+
+The backend and worker image entrypoint also supports `<VARIABLE>_FILE` for mounted secrets: provide the matching file-path variable, mount the file read-only into the container, and leave the direct value empty. The loader reads the file without printing its value and replaces the placeholder environment variable before starting Python. Keep file-backed secret paths in the deployment's Compose override/secret manager configuration; do not commit secret files.
+The generator refuses to overwrite an existing `infra/.env` or `infra/secrets/`; preserve or remove existing files deliberately before regenerating. The CI smoke runner has the same guard and cleans up only the local files it created.
+PostgreSQL's mounted `pg_hba.conf` rejects every non-TLS TCP connection and permits TLS TCP sessions only with SCRAM-SHA-256 authentication; local Unix-socket connections are retained for the official image's initialization and health check.

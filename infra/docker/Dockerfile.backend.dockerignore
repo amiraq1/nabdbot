@@ -1,0 +1,21 @@
+# Default-deny root context; re-include only backend runtime inputs below.
+**
+!backend/
+!backend/requirements.txt
+!backend/app/
+!backend/app/**
+!config/
+!config/timings.json
+!infra/
+!infra/scripts/
+!infra/scripts/secret_env.py
+
+# Explicitly exclude all local credentials and unrelated application sources.
+.env
+**/.env
+infra/secrets/**
+android/**
+worker/**
+**/tests/**
+**/__pycache__/**
+**/*.py[cod]
