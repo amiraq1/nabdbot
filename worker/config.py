@@ -9,6 +9,28 @@ from typing import Mapping
 from urllib.parse import parse_qs, urlparse
 
 _ALLOWED_ENVS = frozenset({"production", "development", "test"})
+DEFAULT_EGRESS_PROXY_URL = "http://egress-proxy-worker:3129"
+
+
+def _validate_egress_proxy_url(value: str) -> None:
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("NABDBOT_WORKER_EGRESS_PROXY_URL is malformed") from exc
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "egress-proxy-worker"
+        or port != 3129
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "NABDBOT_WORKER_EGRESS_PROXY_URL must be http://egress-proxy-worker:3129 with no credentials or path"
+        )
 
 
 def _float_value(source: Mapping[str, str], name: str, default: float) -> float:
@@ -36,6 +58,7 @@ class WorkerSettings:
     database_url: str
     worker_id: str
     app_env: str = "production"
+    egress_proxy_url: str | None = None
     poll_seconds: float = 1.0
     batch_size: int = 25
     lease_seconds: int = 60
@@ -46,6 +69,8 @@ class WorkerSettings:
         if normalized not in _ALLOWED_ENVS:
             raise ValueError("NABDBOT_ENV must be production, development, or test")
         object.__setattr__(self, "app_env", normalized)
+        if self.egress_proxy_url is not None:
+            _validate_egress_proxy_url(self.egress_proxy_url)
         parsed = urlparse(self.database_url)
         if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
             raise ValueError("NABDBOT_WORKER_DATABASE_URL must be a PostgreSQL DSN")
@@ -69,6 +94,8 @@ class WorkerSettings:
                 raise ValueError(
                     "Production worker database DSN requires sslmode=require, verify-ca, or verify-full"
                 )
+            if not self.egress_proxy_url:
+                raise ValueError("NABDBOT_WORKER_EGRESS_PROXY_URL is required in production")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "WorkerSettings":
@@ -84,6 +111,9 @@ class WorkerSettings:
             database_url=database_url,
             worker_id=worker_id,
             app_env=app_env,
+            egress_proxy_url=(
+                source.get("NABDBOT_WORKER_EGRESS_PROXY_URL", "").strip() or None
+            ),
             poll_seconds=_float_value(source, "NABDBOT_WORKER_POLL_SECONDS", 1.0),
             batch_size=_int_value(source, "NABDBOT_WORKER_BATCH_SIZE", 25),
             lease_seconds=_int_value(source, "NABDBOT_WORKER_LEASE_SECONDS", 60),

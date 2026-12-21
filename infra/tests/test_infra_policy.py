@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 import yaml
 
@@ -22,12 +23,23 @@ def test_internal_and_public_network_membership_is_exact() -> None:
     services = compose["services"]
     assert compose["networks"]["db_internal"]["internal"] is True
     assert compose["networks"]["edge_net"]["internal"] is True
-    assert set(compose["networks"]) == {"db_internal", "edge_net", "public_net", "egress_net"}
+    assert set(compose["networks"]) == {
+        "db_internal",
+        "edge_net",
+        "public_net",
+        "egress_net",
+        "backend_egress",
+        "worker_egress",
+    }
+    assert compose["networks"]["backend_egress"]["internal"] is True
+    assert compose["networks"]["worker_egress"]["internal"] is True
     expected_members = {
         "db_internal": {"postgres", "migrate", "backend", "worker"},
         "edge_net": {"proxy", "backend"},
         "public_net": {"proxy"},
-        "egress_net": {"backend", "worker"},
+        "egress_net": {"egress-proxy"},
+        "backend_egress": {"backend", "egress-proxy"},
+        "worker_egress": {"worker", "egress-proxy"},
     }
     actual_members = {
         network: {
@@ -45,7 +57,43 @@ def test_no_database_port_is_published_and_only_proxy_has_host_ports() -> None:
     assert "ports" not in services["postgres"]
     assert "ports" not in services["backend"]
     assert "ports" not in services["worker"]
+    assert "ports" not in services["egress-proxy"]
     assert set(services["proxy"]["ports"]) == {"${HTTP_PORT:-80}:80", "${HTTPS_PORT:-443}:443"}
+
+
+def test_egress_proxy_has_distinct_listeners_and_hardened_digest_pinned_image() -> None:
+    services = _compose()["services"]
+    backend = services["backend"]
+    worker = services["worker"]
+    egress = services["egress-proxy"]
+    assert backend["environment"]["NABDBOT_EGRESS_PROXY_URL"].endswith(
+        "http://egress-proxy-backend:3128}"
+    )
+    assert worker["environment"]["NABDBOT_WORKER_EGRESS_PROXY_URL"].endswith(
+        "http://egress-proxy-worker:3129}"
+    )
+    assert "egress_net" not in backend["networks"]
+    assert "egress_net" not in worker["networks"]
+    assert egress["networks"]["backend_egress"]["ipv4_address"] == "172.29.240.2"
+    assert egress["networks"]["worker_egress"]["ipv4_address"] == "172.29.241.2"
+    assert egress["networks"]["backend_egress"]["aliases"] == ["egress-proxy-backend"]
+    assert egress["networks"]["worker_egress"]["aliases"] == ["egress-proxy-worker"]
+    assert egress["read_only"] is True
+    assert "ALL" in egress["cap_drop"]
+    assert "no-new-privileges:true" in egress["security_opt"]
+    assert egress["pids_limit"] == 64
+    assert egress["mem_limit"] == "128m"
+    assert "healthcheck" in egress
+    proxy_source = (ROOT / "backend" / "app" / "egress" / "proxy_server.py").read_text(
+        encoding="utf-8"
+    )
+    tunnel_workers = int(re.search(r"^MAX_TUNNEL_WORKERS = (\d+)$", proxy_source, re.MULTILINE)[1])
+    dns_workers = int(re.search(r"^MAX_DNS_WORKERS = (\d+)$", proxy_source, re.MULTILINE)[1])
+    assert 2 * tunnel_workers + 2 * dns_workers + 4 < egress["pids_limit"]
+    dockerfile = (ROOT / "infra" / "docker" / "Dockerfile.egress").read_text(encoding="utf-8")
+    assert "python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14" in dockerfile
+    assert "USER 10001:10001" in dockerfile
+    assert 'CMD ["python", "-m", "app.egress.proxy_server"]' in dockerfile
 
 
 def test_database_urls_are_tls_verified_and_role_specific() -> None:
@@ -103,6 +151,21 @@ def test_runtime_images_are_hardened_for_read_only_non_root_execution() -> None:
         assert "USER 10001" in dockerfile
         assert "python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14" in dockerfile
         assert "requirements.txt" in dockerfile
+    worker_dockerfile = (ROOT / "infra" / "docker" / "Dockerfile.worker").read_text(
+        encoding="utf-8"
+    )
+    worker_ignore = (
+        ROOT / "infra" / "docker" / "Dockerfile.worker.dockerignore"
+    ).read_text(encoding="utf-8")
+    worker_smoke = (ROOT / "infra" / "scripts" / "ci_smoke_test.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "COPY --chown=10001:10001 --chmod=0444 config/timings.json /srv/nabdbot/config/timings.json" in worker_dockerfile
+    assert "RUN chmod 0555 /srv/nabdbot/config" in worker_dockerfile
+    assert "os.access(directory, os.X_OK, effective_ids=True)" in worker_smoke
+    assert "OBSERVED worker_policy_directory=" in worker_smoke
+    assert "!config/" in worker_ignore
+    assert "!config/timings.json" in worker_ignore
     services = _compose()["services"]
     for service in ("backend", "worker"):
         assert services[service]["read_only"] is True
@@ -115,7 +178,11 @@ def test_runtime_images_are_hardened_for_read_only_non_root_execution() -> None:
 
 
 def test_dockerfile_specific_ignores_protect_root_build_contexts() -> None:
-    for name in ("Dockerfile.backend.dockerignore", "Dockerfile.worker.dockerignore"):
+    for name in (
+        "Dockerfile.backend.dockerignore",
+        "Dockerfile.worker.dockerignore",
+        "Dockerfile.egress.dockerignore",
+    ):
         ignore = (ROOT / "infra" / "docker" / name).read_text(encoding="utf-8")
         assert ".env" in ignore
         assert "secrets" in ignore
@@ -190,18 +257,14 @@ def test_migration_runner_tracks_applied_files_and_repeats_role_provisioning() -
     assert '--file="$PROVISION_SQL"' in script
 
 
-def test_direct_egress_is_an_explicit_release_no_go_not_a_proxy_claim() -> None:
-    # Open Release No-Go / PR #9 follow-up: backend OIDC/model gateway (trust_env=False)
-    # and worker SafeEgressClient (socket.create_connection) still use direct HTTPS egress.
-    # They are attached to egress_net for current behavior; no proxy or destination
-    # allowlist is enforced by this PR. PR #9 must move both behind isolated egress proxy.
+def test_egress_runtime_evidence_stays_a_release_no_go() -> None:
     readme = README_PATH.read_text(encoding="utf-8").lower()
     assert "release no-go" in readme
-    assert "pr #9" in readme
-    assert "trust_env=false" in readme
-    assert "socket.create_connection" in readme
-    assert "egress_net" in readme
-    assert "does not enforce an egress proxy or destination allowlist" in readme
+    assert "adr-007" in readme
+    assert "adr-008" in readme
+    assert "runtime isolation" in readme
+    assert "unverified" in readme
+    assert "egress gap is closed" not in readme
 
 
 def test_release_stays_no_go_pending_adrs() -> None:
@@ -221,12 +284,40 @@ def test_ci_scanner_is_sha_pinned_to_the_incident_cleared_release() -> None:
 def test_operational_scripts_are_present_and_smoke_runner_runs_migrations_twice() -> None:
     assert (ROOT / "infra" / "scripts" / "generate_local_secrets.sh").is_file()
     assert (ROOT / "infra" / "scripts" / "apply_migrations.sh").is_file()
+    assert (ROOT / "infra" / "scripts" / "ci_egress_runtime_probe.py").is_file()
     smoke = (ROOT / "infra" / "scripts" / "ci_smoke_test.sh").read_text(encoding="utf-8")
     assert smoke.count('"${COMPOSE[@]}" run --rm migrate') == 2
     assert "check_runtime_roles.py" in smoke
     assert "backend python -" in smoke
     assert "NABDBOT_DATABASE_URL NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL" in smoke
     assert "--entrypoint python worker - NABDBOT_WORKER_DATABASE_URL" in smoke
-    assert 'logs --no-color --tail=120 postgres migrate backend worker proxy' in smoke
+    assert 'logs --no-color --tail=120 postgres migrate backend worker egress-proxy proxy' in smoke
+    assert 'NABDBOT_EGRESS_SERVICE=backend backend python -' in smoke
+    assert 'NABDBOT_EGRESS_SERVICE=worker worker python -' in smoke
+    assert "worker_policy_loaded=true" in smoke
+    assert "load_egress_policy()" in smoke
+    assert "mode={mode:04o}" in smoke
+    assert "ci_egress_runtime_probe.py" in smoke
     assert "https://localhost:8443/healthz" in smoke
     assert "infra-smoke-not-found" in smoke
+    assert "ci_worker_cycle_probe.py" in smoke
+    assert "worker_stability_start" in smoke
+    assert '[ "$worker_stability_duration" -lt 60 ]' in smoke
+    assert "docker inspect" in smoke
+    egress_probe = (ROOT / "infra" / "scripts" / "ci_egress_runtime_probe.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'client.fetch(allowed_url, method="HEAD")' in egress_probe
+
+
+def test_worker_set_privilege_migration_preserves_membership_and_execute_grants() -> None:
+    migration = (
+        ROOT / "backend" / "db" / "migrations" / "0014_worker_login_set_privileges.sql"
+    ).read_text(encoding="utf-8")
+    assert "pg_has_role(session_user, ''nabdbot_worker'', ''USAGE'')" in migration
+    assert "pg_has_role(session_user, ''nabdbot_worker'', ''SET'')" in migration
+    assert "v_updated <> 6" in migration
+    assert "outbox_worker_discovery_owner_select" in migration
+    assert "TO nabdbot_owner" in migration
+    assert re.search(r"(?m)^\s*GRANT\b", migration, re.IGNORECASE) is None
+    assert re.search(r"(?m)^\s*REVOKE\b", migration, re.IGNORECASE) is None

@@ -121,7 +121,12 @@ def _request_from_arguments(arguments: dict[str, Any]) -> WebFetchRequest:
             audit_metadata={"classification": "permanent_policy_denial"},
         )
     try:
-        validate_url(url)
+        validated = validate_url(url)
+        if validated.scheme != "https" or validated.port != 443:
+            raise EgressPolicyError(
+                "SSRF_SCHEME_NOT_ALLOWED",
+                "Worker web_fetch permits HTTPS on port 443 only.",
+            )
     except EgressPolicyError as error:
         code = error.code if _ERROR_CODE_RE.fullmatch(error.code) else "WEB_FETCH_POLICY_DENIED"
         raise ToolExecutionFailure(

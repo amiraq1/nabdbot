@@ -191,3 +191,30 @@ def test_stream_byte_limit_cuts_off_cumulative_response() -> None:
         assert caught.value.code == "GATEWAY_STREAM_TOO_LARGE"
 
     asyncio.run(run())
+
+
+
+def test_oidc_and_gateway_require_the_backend_proxy_for_real_networks() -> None:
+    settings = Settings(app_env="test", oidc_client_id=CLIENT_ID, nomask_api_key="offline-key")
+    oidc = GoogleOIDCClient(settings)
+    timings = load_timings(REPO_ROOT / "config" / "timings.json")
+    gateway = ModelGateway(settings, timings)
+
+    with pytest.raises(OIDCValidationError, match="proxy is not configured"):
+        oidc._proxy_options()
+    with pytest.raises(GatewayError) as caught:
+        gateway._proxy_options()
+    assert caught.value.code == "GATEWAY_EGRESS_PROXY_MISSING"
+
+    proxied = Settings(
+        app_env="test",
+        oidc_client_id=CLIENT_ID,
+        nomask_api_key="offline-key",
+        egress_proxy_url="http://egress-proxy-backend:3128",
+    )
+    assert GoogleOIDCClient(proxied)._proxy_options() == {
+        "proxy": "http://egress-proxy-backend:3128"
+    }
+    assert ModelGateway(proxied, timings)._proxy_options() == {
+        "proxy": "http://egress-proxy-backend:3128"
+    }

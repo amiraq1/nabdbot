@@ -17,6 +17,10 @@ DEFAULT_GOOGLE_ISSUER = "https://accounts.google.com"
 DEFAULT_GOOGLE_JWKS_URI = "https://www.googleapis.com/oauth2/v3/certs"
 DEFAULT_GOOGLE_AUTHORIZATION_URI = "https://accounts.google.com/o/oauth2/v2/auth"
 DEFAULT_GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+DEFAULT_EGRESS_PROXY_URL = "http://egress-proxy-backend:3128"
+BACKEND_EGRESS_HOSTS = frozenset(
+    {"accounts.google.com", "api.nomask.ai", "oauth2.googleapis.com", "www.googleapis.com"}
+)
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _ALLOWED_ENVS = frozenset({"production", "development", "test"})
@@ -74,6 +78,44 @@ def _parse_trusted_proxy_cidrs(value: str | None) -> tuple[str, ...]:
         if normalized not in networks:
             networks.append(normalized)
     return tuple(networks)
+
+
+def _validate_egress_proxy_url(value: str) -> None:
+    """Require the dedicated in-network backend CONNECT listener, never an env proxy."""
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("NABDBOT_EGRESS_PROXY_URL is malformed") from exc
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "egress-proxy-backend"
+        or port != 3128
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "NABDBOT_EGRESS_PROXY_URL must be http://egress-proxy-backend:3128 with no credentials or path"
+        )
+
+
+def _require_approved_https_endpoint(name: str, value: str) -> None:
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an approved HTTPS endpoint on port 443") from exc
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in BACKEND_EGRESS_HOSTS
+        or port not in (None, 443)
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError(f"{name} must be an approved HTTPS endpoint on port 443")
 
 
 _PRODUCTION_POSTGRES_SSLMODES = frozenset({"require", "verify-ca", "verify-full"})
@@ -154,6 +196,7 @@ class Settings:
     oidc_authorization_uri: str = DEFAULT_GOOGLE_AUTHORIZATION_URI
     oidc_token_uri: str = DEFAULT_GOOGLE_TOKEN_URI
     oidc_redirect_uris: tuple[str, ...] = ()
+    egress_proxy_url: str | None = None
     jwt_secret: str | None = None
     jwt_issuer: str = "nabdbot-api"
     jwt_audience: str = "nabdbot-client"
@@ -169,6 +212,8 @@ class Settings:
         if normalized not in _ALLOWED_ENVS:
             raise ValueError("NABDBOT_ENV must be production, development, or test")
         object.__setattr__(self, "app_env", normalized)
+        if self.egress_proxy_url is not None:
+            _validate_egress_proxy_url(self.egress_proxy_url)
         ttl = self.security_floor_manifest_ttl_seconds
         if ttl is not None and (
             isinstance(ttl, bool) or not isinstance(ttl, int) or not 1 <= ttl <= 86_400
@@ -192,6 +237,7 @@ class Settings:
             "NABDBOT_DATABASE_URL": self.database_url,
             "NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL": self.security_floor_admin_database_url,
             "NABDBOT_OIDC_CLIENT_ID": self.oidc_client_id,
+            "NABDBOT_EGRESS_PROXY_URL": self.egress_proxy_url,
             "NABDBOT_JWT_SECRET": self.jwt_secret,
             "NOMASK_API_KEY": self.nomask_api_key,
         }
@@ -210,17 +256,13 @@ class Settings:
             )
         validate_production_postgres_dsn(self.database_url)
         validate_production_postgres_dsn(self.security_floor_admin_database_url)
-        provider_url = urlparse(self.nomask_base_url)
-        if provider_url.scheme != "https" or not provider_url.hostname:
-            raise ValueError("NOMASK_BASE_URL must be an HTTPS URL in production")
+        _require_approved_https_endpoint("NOMASK_BASE_URL", self.nomask_base_url)
         for name, uri in (
             ("NABDBOT_OIDC_JWKS_URI", self.oidc_jwks_uri),
             ("NABDBOT_OIDC_AUTHORIZATION_URI", self.oidc_authorization_uri),
             ("NABDBOT_OIDC_TOKEN_URI", self.oidc_token_uri),
         ):
-            parsed = urlparse(uri)
-            if parsed.scheme != "https" or not parsed.hostname:
-                raise ValueError(f"{name} must be an HTTPS URL")
+            _require_approved_https_endpoint(name, uri)
         if self.oidc_issuer not in {"https://accounts.google.com", "accounts.google.com"}:
             raise ValueError("NABDBOT_OIDC_ISSUER must identify Google Accounts")
         if not self.security_floor_private_key or not self.security_floor_key_id:
@@ -262,6 +304,7 @@ class Settings:
             ),
             oidc_token_uri=_clean_optional(source.get("NABDBOT_OIDC_TOKEN_URI")) or DEFAULT_GOOGLE_TOKEN_URI,
             oidc_redirect_uris=_parse_redirect_uris(source.get("NABDBOT_OIDC_REDIRECT_URIS")),
+            egress_proxy_url=_clean_optional(source.get("NABDBOT_EGRESS_PROXY_URL")),
             jwt_secret=_clean_optional(source.get("NABDBOT_JWT_SECRET")),
             jwt_issuer=_clean_optional(source.get("NABDBOT_JWT_ISSUER")) or "nabdbot-api",
             jwt_audience=_clean_optional(source.get("NABDBOT_JWT_AUDIENCE")) or "nabdbot-client",

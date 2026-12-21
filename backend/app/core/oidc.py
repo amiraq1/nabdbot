@@ -55,6 +55,13 @@ class GoogleOIDCClient:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._jwks_cache: dict[str, Any] | None = None
 
+    def _proxy_options(self) -> dict[str, str]:
+        if self.settings.egress_proxy_url:
+            return {"proxy": self.settings.egress_proxy_url}
+        if self.transport is None:
+            raise OIDCValidationError("OIDC egress proxy is not configured")
+        return {}
+
     def authorization_url(
         self, *, state: str, nonce: str, redirect_uri: str, code_challenge: str
     ) -> str:
@@ -93,6 +100,7 @@ class GoogleOIDCClient:
                 timeout=httpx.Timeout(10.0),
                 trust_env=False,
                 follow_redirects=False,
+                **self._proxy_options(),
             ) as client:
                 response = await client.post(self.settings.oidc_token_uri, data=form)
                 response.raise_for_status()
@@ -180,6 +188,7 @@ class GoogleOIDCClient:
                 timeout=httpx.Timeout(10.0),
                 trust_env=False,
                 follow_redirects=False,
+                **self._proxy_options(),
             ) as client:
                 response = await client.get(self.settings.oidc_jwks_uri)
                 response.raise_for_status()

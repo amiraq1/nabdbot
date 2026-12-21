@@ -33,6 +33,7 @@ def _production_settings(**overrides: object) -> Settings:
         "oidc_redirect_uris": ("com.nabdbot.app:/oauth2redirect",),
         "jwt_secret": secrets.token_urlsafe(48),
         "nomask_api_key": "test-only-provider-key",
+        "egress_proxy_url": "http://egress-proxy-backend:3128",
         "security_floor_private_key": base64.urlsafe_b64encode(ephemeral_key).decode().rstrip("="),
         "security_floor_key_id": "config-validation",
         "security_floor_min_version_code": 1,
@@ -62,6 +63,27 @@ def test_environment_defaults_to_production_and_missing_config_fails_startup() -
     with pytest.raises(ValueError, match="Missing required production configuration"):
         with TestClient(create_app(settings=settings)):
             pass
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://egress-proxy-worker:3129",
+        "http://egress-proxy-backend:3129",
+        "https://egress-proxy-backend:3128",
+        "http://user:secret@egress-proxy-backend:3128",
+        "http://egress-proxy-backend:3128/extra",
+    ],
+)
+def test_backend_proxy_url_must_select_its_dedicated_listener(value: str) -> None:
+    with pytest.raises(ValueError, match="NABDBOT_EGRESS_PROXY_URL"):
+        Settings(egress_proxy_url=value)
+
+
+def test_production_requires_the_backend_egress_proxy() -> None:
+    settings = _production_settings(egress_proxy_url=None)
+    with pytest.raises(ValueError, match="NABDBOT_EGRESS_PROXY_URL"):
+        settings.validate_production()
 
 
 def test_production_rejects_development_authentication_configuration() -> None:

@@ -1,17 +1,20 @@
 # Production infrastructure stack
 
-**Release status: NO-GO.** Do not deploy the production stack until both [ADR-007](../docs/adr/ADR-007-cloud-host-sizing.md) and [ADR-008](../docs/adr/ADR-008-free-ai-providers.md) are closed and the direct-egress follow-up below is resolved. PR #8 provides a deployable Compose baseline and CI validation; it is not production approval.
+**Release status: NO-GO.** Do not deploy the production stack until both [ADR-007](../docs/adr/ADR-007-cloud-host-sizing.md) and [ADR-008](../docs/adr/ADR-008-free-ai-providers.md) are closed and Compose runtime evidence confirms the egress boundary. The proxy topology and application wiring are implemented, but runtime isolation and Docker embedded-DNS behavior remain unverified until the runtime smoke checks pass.
 
 This setup uses [Docker Compose](./docker-compose.yml), digest-pinned application and service images, a Caddy HTTPS reverse proxy, a TLS-only PostgreSQL connection, isolated service networks, and dedicated runtime login principals. All secrets in examples are placeholders. The included generator creates local-only smoke-test values and must never be used to provision production credentials.
 
 ## Network layout and current Release No-Go
 
 - `db_internal` is `internal: true` and contains only `postgres`, `migrate`, `backend`, and `worker`. PostgreSQL has no published host port.
-- `edge_net` is `internal: true` and contains only `proxy` and `backend`. The proxy is the only service publishing host ports.
+- `edge_net` is `internal: true` and contains only `proxy` and `backend`. The reverse proxy is the only service publishing host ports.
 - `public_net` contains only `proxy`.
-- `egress_net` is the explicitly named ordinary bridge used by `backend` and `worker` for their current outbound HTTPS behavior.
+- `backend_egress` and `worker_egress` are separate `internal: true` networks. Backend and worker each share only their own egress network with the proxy; each listener is bound to its network address and has its own policy.
+- `egress_net` is an ordinary bridge attached only to `egress-proxy`. Neither PostgreSQL nor the reverse proxy can reach it, and backend/worker have no external route through their own network memberships.
 
-**Open Release No-Go / follow-up: PR #9.** The backend's OIDC and model-gateway clients set `trust_env=False`; the worker's `SafeEgressClient` uses direct `socket.create_connection`. Both therefore make direct HTTPS egress through `egress_net` today. This PR does not enforce an egress proxy or destination allowlist. PR #9 must move both clients behind a dedicated isolated egress proxy and verify destination enforcement before this release gate can be reconsidered.
+The backend and worker use explicit proxy URLs with `trust_env=False` and no direct fallback. The proxy accepts CONNECT to HTTPS port 443 only, does not terminate TLS, validates all DNS A/AAAA answers against the shared SSRF policy, then connects to a validated numeric IP. Backend CONNECT requests are allowlisted to Google OIDC/JWKS and `api.nomask.ai`; the worker policy permits public HTTPS only. Worker `web_fetch` rejects plain HTTP and non-443 ports.
+
+**Release evidence is still open.** The local environment used for this implementation has no Docker Engine, so Compose direct-route failures, allowed/forbidden runtime traffic, and Docker embedded-DNS behavior have not been observed here. CI includes those runtime probes; until their results are available, do not describe the egress gap as closed. Release remains NO-GO pending runtime evidence and ADR-007/ADR-008.
 
 Caddy terminates public HTTPS and proxies only to `backend:8000`; it enforces a 64 KB request-body limit and standard response headers. Caddy obtains production certificates automatically for a publicly resolvable `PUBLIC_HOST`; `PUBLIC_HOST=localhost` uses Caddy's local development CA for the smoke test. Do not expose the internal Caddy CA as a production trust chain.
 
@@ -45,7 +48,7 @@ docker compose --env-file infra/.env -f infra/docker-compose.yml up -d postgres
 # Run migrations and provision runtime login roles as an explicit ops action.
 docker compose --profile ops --env-file infra/.env -f infra/docker-compose.yml run --rm migrate
 # Then start the runtime and public proxy.
-docker compose --env-file infra/.env -f infra/docker-compose.yml up -d --build backend worker proxy
+docker compose --env-file infra/.env -f infra/docker-compose.yml up -d --build backend worker egress-proxy proxy
 ```
 
 The generated local environment uses random local database/JWT/signing keys, a locally generated PostgreSQL CA and server certificate, placeholder OIDC/provider values, `PUBLIC_HOST=localhost`, and ports 8080/8443. It is for local smoke tests only. To remove the local stack and its database volume, run `docker compose --env-file infra/.env -f infra/docker-compose.yml down --volumes`; then deliberately remove `infra/.env` and `infra/secrets/` if they remain.
@@ -54,14 +57,14 @@ The generated local environment uses random local database/JWT/signing keys, a l
 
 ## Deployment and migration procedure
 
-1. Close ADR-007 and ADR-008, resolve the PR #9 direct-egress gap, and confirm the Release No-Go gates have been signed off.
+1. Close ADR-007 and ADR-008, obtain passing Compose runtime evidence for direct-route denial and proxy policy enforcement, and confirm the Release No-Go gates have been signed off.
 2. Select a supported host size and backup/restore target. Configure DNS for `PUBLIC_HOST`, allow inbound TCP 80/443 only to the proxy, and do not publish PostgreSQL or application ports.
 3. Provision production values in a secret manager: bootstrap password, three runtime role passwords, OIDC client settings/redirect allowlist, NoMask API key, high-entropy JWT secret, Ed25519 security-floor private key/key ID/minimum version, PostgreSQL CA/server certificate, and ACME contact. Never place production values in Git or image layers.
 4. Populate the deployment's environment file/secret injection and mount the PostgreSQL CA, server certificate, and key at the paths expected by Compose. Ensure the leaf certificate SAN covers `postgres` inside the Compose network.
 5. Review `docker compose config`; pull/build the intended images and record their digests. The base images are pinned by immutable digests in the Compose/Dockerfile definitions.
 6. Start PostgreSQL and wait for its health check. Run the migration job explicitly with `--profile ops`; on first application it applies `0001_roles.sql`, provisions the three matching NOINHERIT login principals, then applies the remaining migrations in lexical order. Later runs skip recorded migrations and still refresh the role login principals. The migration/bootstrap credentials are not passed to the runtime services.
 7. Start backend, worker, and proxy. Verify backend and database health, HTTPS certificate/domain, `/healthz`, and authenticated API behavior. Confirm the runtime role/TLS checks pass before opening traffic.
-8. Monitor PostgreSQL TLS, proxy certificate renewal, application logs, disk/backup status, failed login events, and direct egress until PR #9 is released. This stack's present direct HTTPS path remains a Release No-Go.
+8. Monitor PostgreSQL TLS, proxy certificate renewal, application logs, disk/backup status, failed login events, and proxy-denied egress attempts. Keep the Release No-Go in place until the runtime egress tests and both ADRs are closed.
 
 Each migration filename is recorded in the bootstrap-owned `public.nabdbot_schema_migrations` table in the same transaction as its SQL, so a repeat run does not replay non-idempotent migrations. The `0001_roles.sql` login-principal provisioner runs on every invocation to refresh credentials and grants. Migrations that make incompatible data changes still require a reviewed backup and forward/rollback plan before execution. CI runs the migration job twice against its ephemeral PostgreSQL instance to exercise repeatability.
 
@@ -92,7 +95,7 @@ Before a schema migration, capture and verify a recoverable point-in-time backup
 
 ## CI gates and image provenance
 
-CI performs structural policy checks, Python lint, shell syntax checks, Compose configuration validation, backend/worker image builds, an ephemeral TLS-enabled PostgreSQL smoke deployment, two migration runs, proxy HTTPS health/404 checks, and exact runtime role/TLS session checks. Trivy filesystem and image scans use the immutable `aquasecurity/trivy-action` commit for v0.35.0 and explicitly select Trivy v0.69.3. The [upstream incident notice](https://github.com/aquasecurity/trivy/discussions/10425) identified v0.69.4 and v0.69.5-v0.69.6 as affected and v0.69.3 or earlier as not affected; the [v0.35.0 release metadata](https://api.github.com/repos/aquasecurity/trivy-action/releases/tags/0.35.0) records the immutable release and its Trivy v0.69.3 update.
+CI performs structural policy checks, Python lint, shell syntax checks, Compose configuration validation, backend/worker/egress-proxy image builds and scans, an ephemeral TLS-enabled PostgreSQL smoke deployment, two migration runs, proxy HTTPS health/404 checks, exact runtime role/TLS session checks, and egress runtime probes for direct-route denial, allowed/forbidden proxy traffic, and asserted external-name DNS resolution from the internal service networks. Those probe results become runtime evidence only when CI actually runs and passes. Trivy filesystem and image scans use the immutable `aquasecurity/trivy-action` commit for v0.35.0 and explicitly select Trivy v0.69.3. The [upstream incident notice](https://github.com/aquasecurity/trivy/discussions/10425) identified v0.69.4 and v0.69.5-v0.69.6 as affected and v0.69.3 or earlier as not affected; the [v0.35.0 release metadata](https://api.github.com/repos/aquasecurity/trivy-action/releases/tags/0.35.0) records the immutable release and its Trivy v0.69.3 update.
 
 Pinned upstream image-index digests were checked against the official [Python](https://hub.docker.com/v2/repositories/library/python/tags/3.12-slim), [PostgreSQL](https://hub.docker.com/v2/repositories/library/postgres/tags/16-alpine), and [Caddy](https://hub.docker.com/v2/repositories/library/caddy/tags/2) Docker Hub tag metadata. Image rebuilds should be reviewed as supply-chain updates, not automatic floating-tag changes.
 

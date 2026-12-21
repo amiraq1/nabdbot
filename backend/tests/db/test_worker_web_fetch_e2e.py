@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import socket
+import ssl
+import tempfile
 import threading
 from typing import Any
 import uuid
 
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 import psycopg
 import pytest
 
@@ -36,6 +43,7 @@ def test_approved_web_fetch_outbox_executes_with_safe_egress_and_audits_denial(
     seeded_gateway_tenants: dict[str, dict[str, Any]],
 ) -> None:
     from backend.app.egress import SafeEgressClient
+    from backend.app.egress.proxy_server import WORKER_POLICY, create_proxy_server
 
     response_body = b"public page api_key=top-secret"
     requests: list[str] = []
@@ -56,15 +64,65 @@ def test_approved_web_fetch_outbox_executes_with_safe_egress_and_audits_denial(
         def log_message(self, *_: object) -> None:
             pass
 
+    temporary_directory = tempfile.TemporaryDirectory()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "public.example")])
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(minutes=10))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("public.example")]), critical=False
+        )
+        .sign(private_key, hashes.SHA256())
+    )
+    certificate_path = os.path.join(temporary_directory.name, "server.crt")
+    private_key_path = os.path.join(temporary_directory.name, "server.key")
+    with open(certificate_path, "wb") as certificate_file:
+        certificate_file.write(certificate.public_bytes(serialization.Encoding.PEM))
+    with open(private_key_path, "wb") as key_file:
+        key_file.write(
+            private_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            )
+        )
+    server_tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_tls_context.load_cert_chain(certificate_path, private_key_path)
+    client_tls_context = ssl.create_default_context(
+        cadata=certificate.public_bytes(serialization.Encoding.PEM).decode("ascii")
+    )
     server = ThreadingHTTPServer(("127.0.0.1", 0), LocalHandler)
     server.daemon_threads = True
+    server.socket = server_tls_context.wrap_socket(server.socket, server_side=True)
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
+    pinned_connections: list[tuple[str, int]] = []
+
+    def resolver(host: str, _port: int) -> list[str]:
+        return ["10.23.0.8"] if host == "blocked.example" else ["93.184.216.34"]
+
+    def connector(ip: str, port: int, timeout: float) -> socket.socket:
+        pinned_connections.append((ip, port))
+        return socket.create_connection(("127.0.0.1", server.server_port), timeout=timeout)
+
+    proxy_server = create_proxy_server(
+        "127.0.0.1", 0, WORKER_POLICY, resolver=resolver, connector=connector
+    )
+    proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
+    proxy_thread.start()
+    proxy_url = f"http://127.0.0.1:{proxy_server.server_address[1]}"
     records: list[dict[str, Any]] = []
     try:
         for label, url in (
-            ("a", "http://public.example/ok"),
-            ("b", "http://blocked.example/denied"),
+            ("a", "https://public.example/ok"),
+            ("b", "https://blocked.example/denied"),
         ):
             tenant = seeded_gateway_tenants[label]
             arguments = {"url": url, "method": "GET"}
@@ -135,21 +193,14 @@ def test_approved_web_fetch_outbox_executes_with_safe_egress_and_audits_denial(
                 }
             )
 
-        pinned_connections: list[tuple[str, int]] = []
-
-        def resolver(host: str, _port: int) -> list[str]:
-            return ["10.23.0.8"] if host == "blocked.example" else ["93.184.216.34"]
-
-        def connector(ip: str, port: int, timeout: float) -> socket.socket:
-            pinned_connections.append((ip, port))
-            return socket.create_connection(("127.0.0.1", server.server_port), timeout=timeout)
-
         registry = ToolRegistry()
         registry.register(
             "web_fetch",
             1,
             WebFetchHandler(
-                client_factory=lambda: SafeEgressClient(resolver=resolver, connector=connector)
+                client_factory=lambda: SafeEgressClient(
+                    proxy_url=proxy_url, ssl_context=client_tls_context
+                )
             ),
         )
         settings = WorkerSettings(
@@ -162,12 +213,16 @@ def test_approved_web_fetch_outbox_executes_with_safe_egress_and_audits_denial(
         runtime = WorkerRuntime(store, ApprovalExecutor(store, registry), batch_size=10)
         assert asyncio.run(runtime.run_once()) == 2
     finally:
+        proxy_server.shutdown()
+        proxy_server.server_close()
+        proxy_thread.join(timeout=2)
         server.shutdown()
         server.server_close()
         server_thread.join(timeout=2)
+        temporary_directory.cleanup()
 
     assert requests == ["/ok"]
-    assert pinned_connections == [("93.184.216.34", 80)]
+    assert pinned_connections == [("93.184.216.34", 443)]
 
     for record in records:
         tenant = record["tenant"]
@@ -193,7 +248,7 @@ def test_approved_web_fetch_outbox_executes_with_safe_egress_and_audits_denial(
             )
             audit_rows = cur.fetchall()
 
-        expected_outcome = "success" if record["url"] == "http://public.example/ok" else "denied"
+        expected_outcome = "success" if record["url"] == "https://public.example/ok" else "denied"
         assert [(row[0], row[1]) for row in audit_rows] == [
             ("intent", "pending"),
             ("outcome", expected_outcome),
@@ -203,7 +258,7 @@ def test_approved_web_fetch_outbox_executes_with_safe_egress_and_audits_denial(
             assert audit_rows[-1][2]["body_preview"] == "public page api_key=[REDACTED]"
             assert "top-secret" not in repr(audit_rows[-1][2])
         else:
-            assert run_status == ("failed", "SSRF_BLOCKED_IP")
-            assert audit_rows[-1][2]["error_code"] == "SSRF_BLOCKED_IP"
+            assert run_status == ("failed", "EGRESS_PROXY_DENIED")
+            assert audit_rows[-1][2]["error_code"] == "EGRESS_PROXY_DENIED"
             assert audit_rows[-1][2]["classification"] == "permanent_policy_denial"
             assert "10.23.0.8" not in repr(audit_rows[-1][2])

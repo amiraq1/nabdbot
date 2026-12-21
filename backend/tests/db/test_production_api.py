@@ -958,9 +958,10 @@ def test_postgres_api_quota_reservation_settlement_and_limit_boundary(pg_api: Ap
     barrier = threading.Barrier(workers)
 
     def submit_at_quota_boundary(index: int) -> int:
+        store = PostgresStore.from_settings(ctx.settings)
         app = create_app(
             settings=ctx.settings,
-            store=ctx.store,
+            store=store,
             gateway=ctx.gateway,
             oidc_provider=ctx.oidc,
         )

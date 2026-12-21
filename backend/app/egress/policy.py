@@ -949,15 +949,20 @@ def resolve_and_validate(
     )
 
 
-def validate_redirect_hop(
+def validate_redirect_target(
     current_url: str | ValidatedURL,
     location: str,
     *,
     hop_number: int,
-    resolver: Callable[..., Iterable[Any]] | None = None,
     policy: EgressPolicy = DEFAULT_POLICY,
 ) -> RedirectHopResult:
-    """Validate a single HTTP redirect hop (bounds, downgrade, URL, fail-closed DNS)."""
+    """Validate redirect syntax and policy without resolving DNS.
+
+    This is only for callers that delegate DNS resolution and pinned-IP dialing to
+    the isolated egress proxy. The default :func:`validate_redirect_hop` remains
+    DNS-validating and must be used whenever the caller opens the destination
+    socket itself.
+    """
     if isinstance(hop_number, bool) or not isinstance(hop_number, int):
         raise RedirectValidationError(
             "SSRF_INVALID_REDIRECT_HOP", "Redirect hop_number must be an integer"
@@ -987,15 +992,37 @@ def validate_redirect_hop(
             f"Redirect downgrade from HTTPS ({previous.normalized_url}) to HTTP ({next_validated.normalized_url}) is forbidden",
         )
 
+    return RedirectHopResult(
+        hop_number=hop_number,
+        validated_url=next_validated,
+        dns_result=None,
+    )
+
+
+def validate_redirect_hop(
+    current_url: str | ValidatedURL,
+    location: str,
+    *,
+    hop_number: int,
+    resolver: Callable[..., Iterable[Any]] | None = None,
+    policy: EgressPolicy = DEFAULT_POLICY,
+) -> RedirectHopResult:
+    """Validate a redirect hop and require DNS validation for its destination."""
+    hop = validate_redirect_target(
+        current_url,
+        location,
+        hop_number=hop_number,
+        policy=policy,
+    )
     dns_result = resolve_and_validate(
-        next_validated.host,
-        next_validated.port,
+        hop.validated_url.host,
+        hop.validated_url.port,
         resolver=resolver,
         policy=policy,
     )
     return RedirectHopResult(
-        hop_number=hop_number,
-        validated_url=next_validated,
+        hop_number=hop.hop_number,
+        validated_url=hop.validated_url,
         dns_result=dns_result,
     )
 
