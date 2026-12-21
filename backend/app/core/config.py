@@ -16,8 +16,6 @@ DEFAULT_NOMASK_BASE_URL = "https://api.nomask.ai/v1"
 DEFAULT_DEV_USER_ID = "00000000-0000-4000-8000-000000000001"
 DEFAULT_GOOGLE_ISSUER = "https://accounts.google.com"
 DEFAULT_GOOGLE_JWKS_URI = "https://www.googleapis.com/oauth2/v3/certs"
-DEFAULT_GOOGLE_AUTHORIZATION_URI = "https://accounts.google.com/o/oauth2/v2/auth"
-DEFAULT_GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
 DEFAULT_EGRESS_PROXY_URL = "http://egress-proxy-backend:3128"
 _CLOUDFLARE_ACCOUNT_ID_RE = re.compile(r"[0-9a-fA-F]{32}\Z")
 _CLOUDFLARE_MODEL_ID_RE = re.compile(r"@cf/[A-Za-z0-9._/-]{1,190}\Z")
@@ -63,12 +61,6 @@ def _parse_bool_flag(value: str | None) -> bool:
     if value is None:
         return False
     return value.strip().lower() in _TRUE_VALUES
-
-
-def _parse_redirect_uris(value: str | None) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    return tuple(dict.fromkeys(item.strip() for item in value.split(",") if item.strip()))
 
 
 def _parse_trusted_proxy_cidrs(value: str | None) -> tuple[str, ...]:
@@ -203,12 +195,8 @@ class Settings:
     database_url: str | None = None
     security_floor_admin_database_url: str | None = None
     oidc_issuer: str = DEFAULT_GOOGLE_ISSUER
-    oidc_client_id: str | None = None
-    oidc_client_secret: str | None = None
+    google_web_client_id: str | None = None
     oidc_jwks_uri: str = DEFAULT_GOOGLE_JWKS_URI
-    oidc_authorization_uri: str = DEFAULT_GOOGLE_AUTHORIZATION_URI
-    oidc_token_uri: str = DEFAULT_GOOGLE_TOKEN_URI
-    oidc_redirect_uris: tuple[str, ...] = ()
     egress_proxy_url: str | None = None
     jwt_secret: str | None = None
     jwt_issuer: str = "nabdbot-api"
@@ -225,6 +213,9 @@ class Settings:
         if normalized not in _ALLOWED_ENVS:
             raise ValueError("NABDBOT_ENV must be production, development, or test")
         object.__setattr__(self, "app_env", normalized)
+        object.__setattr__(
+            self, "google_web_client_id", _clean_optional(self.google_web_client_id)
+        )
         selected_provider = _clean_optional(self.active_model_provider)
         if selected_provider is not None:
             selected_provider = selected_provider.lower()
@@ -308,7 +299,7 @@ class Settings:
         required = {
             "NABDBOT_DATABASE_URL": self.database_url,
             "NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL": self.security_floor_admin_database_url,
-            "NABDBOT_OIDC_CLIENT_ID": self.oidc_client_id,
+            "GOOGLE_WEB_CLIENT_ID": self.google_web_client_id,
             "NABDBOT_EGRESS_PROXY_URL": self.egress_proxy_url,
             "NABDBOT_JWT_SECRET": self.jwt_secret,
         }
@@ -326,8 +317,6 @@ class Settings:
         else:
             required["NABDBOT_MODEL_PROVIDER"] = None
         missing = sorted(name for name, value in required.items() if not value)
-        if not self.oidc_redirect_uris:
-            missing.append("NABDBOT_OIDC_REDIRECT_URIS")
         if missing:
             raise ValueError("Missing required production configuration: " + ", ".join(missing))
         if self.allow_localhost_dev_no_auth or self.dev_bearer_token:
@@ -346,12 +335,7 @@ class Settings:
             _require_approved_https_endpoint(
                 "CLOUDFLARE_API_URL", "https://api.cloudflare.com"
             )
-        for name, uri in (
-            ("NABDBOT_OIDC_JWKS_URI", self.oidc_jwks_uri),
-            ("NABDBOT_OIDC_AUTHORIZATION_URI", self.oidc_authorization_uri),
-            ("NABDBOT_OIDC_TOKEN_URI", self.oidc_token_uri),
-        ):
-            _require_approved_https_endpoint(name, uri)
+        _require_approved_https_endpoint("NABDBOT_OIDC_JWKS_URI", self.oidc_jwks_uri)
         if self.oidc_issuer not in {"https://accounts.google.com", "accounts.google.com"}:
             raise ValueError("NABDBOT_OIDC_ISSUER must identify Google Accounts")
         if not self.security_floor_private_key or not self.security_floor_key_id:
@@ -388,15 +372,8 @@ class Settings:
             database_url=_clean_optional(source.get("NABDBOT_DATABASE_URL")),
             security_floor_admin_database_url=_clean_optional(source.get("NABDBOT_SECURITY_FLOOR_ADMIN_DATABASE_URL")),
             oidc_issuer=_clean_optional(source.get("NABDBOT_OIDC_ISSUER")) or DEFAULT_GOOGLE_ISSUER,
-            oidc_client_id=_clean_optional(source.get("NABDBOT_OIDC_CLIENT_ID")),
-            oidc_client_secret=_clean_optional(source.get("NABDBOT_OIDC_CLIENT_SECRET")),
+            google_web_client_id=_clean_optional(source.get("GOOGLE_WEB_CLIENT_ID")),
             oidc_jwks_uri=_clean_optional(source.get("NABDBOT_OIDC_JWKS_URI")) or DEFAULT_GOOGLE_JWKS_URI,
-            oidc_authorization_uri=(
-                _clean_optional(source.get("NABDBOT_OIDC_AUTHORIZATION_URI"))
-                or DEFAULT_GOOGLE_AUTHORIZATION_URI
-            ),
-            oidc_token_uri=_clean_optional(source.get("NABDBOT_OIDC_TOKEN_URI")) or DEFAULT_GOOGLE_TOKEN_URI,
-            oidc_redirect_uris=_parse_redirect_uris(source.get("NABDBOT_OIDC_REDIRECT_URIS")),
             egress_proxy_url=_clean_optional(source.get("NABDBOT_EGRESS_PROXY_URL")),
             jwt_secret=_clean_optional(source.get("NABDBOT_JWT_SECRET")),
             jwt_issuer=_clean_optional(source.get("NABDBOT_JWT_ISSUER")) or "nabdbot-api",

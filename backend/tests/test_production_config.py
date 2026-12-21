@@ -29,8 +29,7 @@ def _production_settings(**overrides: object) -> Settings:
         "app_env": "production",
         "database_url": "postgresql://nabdbot_test_app:placeholder@127.0.0.1/nabdbot_test?sslmode=verify-full",
         "security_floor_admin_database_url": "postgresql://nabdbot_test_admin:placeholder@127.0.0.1/nabdbot_test?sslmode=verify-full",
-        "oidc_client_id": "production-test-client",
-        "oidc_redirect_uris": ("com.nabdbot.app:/oauth2redirect",),
+        "google_web_client_id": "production-test-web-client",
         "jwt_secret": secrets.token_urlsafe(48),
         "nomask_api_key": "test-only-provider-key",
         "egress_proxy_url": "http://egress-proxy-backend:3128",
@@ -63,6 +62,12 @@ def test_environment_defaults_to_production_and_missing_config_fails_startup() -
     with pytest.raises(ValueError, match="Missing required production configuration"):
         with TestClient(create_app(settings=settings)):
             pass
+
+
+def test_production_requires_google_web_client_id() -> None:
+    settings = _production_settings(google_web_client_id=None)
+    with pytest.raises(ValueError, match="GOOGLE_WEB_CLIENT_ID"):
+        settings.validate_production()
 
 
 @pytest.mark.parametrize(

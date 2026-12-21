@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import hmac
 import ipaddress
 import logging
 from contextlib import asynccontextmanager
@@ -30,7 +29,6 @@ from app.core.oidc import (
     GoogleOIDCClient,
     OIDCProvider,
     OIDCValidationError,
-    pkce_s256,
 )
 from app.core.timings import TimingsConfig, load_timings
 from app.core.tokens import issue_access_token
@@ -108,18 +106,12 @@ class CreateMessageRequest(BaseModel):
 class OIDCStartRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    redirect_uri: str = Field(min_length=1, max_length=2048)
-    code_challenge: str = Field(min_length=43, max_length=43, pattern=r"^[A-Za-z0-9_-]{43}$")
-    code_challenge_method: str = Field(default="S256", pattern="^S256$")
-
 
 class OIDCExchangeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    code: str = Field(min_length=1, max_length=4096)
+    id_token: str = Field(min_length=1, max_length=8192)
     state: str = Field(min_length=20, max_length=256)
-    code_verifier: str = Field(min_length=43, max_length=128)
-    redirect_uri: str = Field(min_length=1, max_length=2048)
     device_id: str | None = Field(default=None, max_length=128)
 
 
@@ -942,11 +934,12 @@ def create_app(
     @app.post("/v1/auth/oidc/start", status_code=status.HTTP_201_CREATED)
     async def oidc_start(payload: OIDCStartRequest) -> dict[str, Any]:
         settings: Settings = app.state.settings
-        if payload.redirect_uri not in settings.oidc_redirect_uris:
+        if not settings.google_web_client_id:
             raise APIError(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                code="OIDC_REDIRECT_URI_REJECTED",
-                message="The redirect URI is not allowlisted.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="OIDC_UNAVAILABLE",
+                message="Sign-in is temporarily unavailable.",
+                retryable=True,
             )
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
@@ -954,17 +947,11 @@ def create_app(
         nonce_hash = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
         ttl = app.state.timings.auth_and_sessions.oidc_challenge_ttl_seconds
         try:
-            authorization_url = app.state.oidc_provider.authorization_url(
-                state=state,
-                nonce=nonce,
-                redirect_uri=payload.redirect_uri,
-                code_challenge=payload.code_challenge,
-            )
             expires_at = await _store_call(app.state.store, "create_oidc_challenge",
                 state_hash=state_hash,
                 nonce_hash=nonce_hash,
-                code_challenge=payload.code_challenge,
-                redirect_uri=payload.redirect_uri,
+                code_challenge=None,
+                redirect_uri=None,
                 ttl_seconds=ttl,
             )
         except (OIDCValidationError, OIDCChallengeError) as exc:
@@ -975,8 +962,8 @@ def create_app(
                 retryable=True,
             ) from exc
         return {
-            "authorization_url": authorization_url,
             "state": state,
+            "nonce": nonce,
             "expires_in": ttl,
             "expires_at": _iso(expires_at),
         }
@@ -984,12 +971,6 @@ def create_app(
     @app.post("/v1/auth/oidc/exchange")
     async def oidc_exchange(payload: OIDCExchangeRequest) -> dict[str, Any]:
         settings: Settings = app.state.settings
-        if payload.redirect_uri not in settings.oidc_redirect_uris:
-            raise APIError(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                code="OIDC_REDIRECT_URI_REJECTED",
-                message="The redirect URI is not allowlisted.",
-            )
         state_hash = hashlib.sha256(payload.state.encode("utf-8")).hexdigest()
         try:
             challenge = await _store_call(app.state.store, "consume_oidc_challenge", state_hash=state_hash)
@@ -999,31 +980,9 @@ def create_app(
                 code="OIDC_STATE_INVALID",
                 message="The sign-in state is invalid, expired, or already used.",
             ) from exc
-        if challenge["redirect_uri"] != payload.redirect_uri:
-            raise APIError(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                code="OIDC_REDIRECT_MISMATCH",
-                message="The redirect URI does not match the sign-in request.",
-            )
         try:
-            verifier_challenge = pkce_s256(payload.code_verifier)
-        except OIDCValidationError as exc:
-            raise APIError(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                code="OIDC_PKCE_INVALID",
-                message="The PKCE verifier is invalid.",
-            ) from exc
-        if not hmac.compare_digest(verifier_challenge, challenge["code_challenge"]):
-            raise APIError(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                code="OIDC_PKCE_MISMATCH",
-                message="The PKCE verifier does not match the sign-in request.",
-            )
-        try:
-            claims = await app.state.oidc_provider.exchange_code(
-                code=payload.code,
-                redirect_uri=payload.redirect_uri,
-                code_verifier=payload.code_verifier,
+            claims = await app.state.oidc_provider.verify_id_token(
+                token=payload.id_token,
                 nonce_hash=challenge["nonce_hash"],
             )
         except OIDCValidationError as exc:

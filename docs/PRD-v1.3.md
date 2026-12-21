@@ -23,7 +23,7 @@
 
 | الفئة | العناصر المشمولة |
 | :--- | :--- |
-| **نطاق الإطلاق الأول (MVP — P0)** | • عميل أندرويد مستقل (Kotlin + Jetpack Compose) بواجهة عربية RTL وإنجليزية LTR، وتخزين آمن وحماية شاشة.<br>• مصادقة إلزامية عبر Google OIDC + PKCE (بمسار خادمي محدد المسؤوليات) وجلسات Backend مع تدوير `refresh_token` الذري.<br>• محادثات محفوظة في PostgreSQL مع عزل RLS صلب وبث SSE بتذكرة أحادية في ترويسة `X-SSE-Ticket` وحدود تزامن وملكية أحداث.<br>• وضعا المهمة `discussion` و`execute` مفروضان عبر `Policy Engine` على الخادم.<br>• موافقات ذرية (`SELECT FOR UPDATE`) مرتبطة بـ `action_hash` و`idempotency_key` وفحص TTL عند الاستهلاك الفعلي.<br>• `Model Gateway` يملك الحصص الذرية والسياسة ومنع المدفوع (وأي Gateway قائم يعمل تحته كـ Adapter).<br>• ذاكرة بحالات (`pending_review` / `active` / `disabled`) ووسم مصدر وعزل محتوى الويب ضد حقن التوجيهات.<br>• أداة `web_fetch` خلف `Egress Proxy` معزول كلياً ضد SSRF (شاملاً IPv4-mapped IPv6 وRedirects وTLS/SNI وفك الضغط).<br>• سجل تدقيق (`audit_log`) بثنائية `intent`/`outcome` وفصل صلاحيات ونسخ مستقل ومعالجة الحالة غير المحسومة.<br>• `Security Floor` الموقّع بـ Ed25519 مع توثيق حدود anti-rollback بعد مسح البيانات، و`DELETE /v1/account` مع استثناءات الاحتفاظ الموثقة. |
+| **نطاق الإطلاق الأول (MVP — P0)** | • عميل أندرويد مستقل (Kotlin + Jetpack Compose) بواجهة عربية RTL وإنجليزية LTR، وتخزين آمن وحماية شاشة.<br>• مصادقة إلزامية عبر Google Credential Manager + ID Token تتحقق منه الخدمة مباشرة، وجلسات Backend مع تدوير `refresh_token` الذري.<br>• محادثات محفوظة في PostgreSQL مع عزل RLS صلب وبث SSE بتذكرة أحادية في ترويسة `X-SSE-Ticket` وحدود تزامن وملكية أحداث.<br>• وضعا المهمة `discussion` و`execute` مفروضان عبر `Policy Engine` على الخادم.<br>• موافقات ذرية (`SELECT FOR UPDATE`) مرتبطة بـ `action_hash` و`idempotency_key` وفحص TTL عند الاستهلاك الفعلي.<br>• `Model Gateway` يملك الحصص الذرية والسياسة ومنع المدفوع (وأي Gateway قائم يعمل تحته كـ Adapter).<br>• ذاكرة بحالات (`pending_review` / `active` / `disabled`) ووسم مصدر وعزل محتوى الويب ضد حقن التوجيهات.<br>• أداة `web_fetch` خلف `Egress Proxy` معزول كلياً ضد SSRF (شاملاً IPv4-mapped IPv6 وRedirects وTLS/SNI وفك الضغط).<br>• سجل تدقيق (`audit_log`) بثنائية `intent`/`outcome` وفصل صلاحيات ونسخ مستقل ومعالجة الحالة غير المحسومة.<br>• `Security Floor` الموقّع بـ Ed25519 مع توثيق حدود anti-rollback بعد مسح البيانات، و`DELETE /v1/account` مع استثناءات الاحتفاظ الموثقة. |
 | **المرحلة اللاحقة (P1)** | • الإدخال والإخراج الصوتي.<br>• ربط Gmail وCalendar عبر OAuth بنطاقات ضيقة وإنشاء مسودات بتأكيد منفصل قبل الإرسال/التثبيت.<br>• فحص الملفات والمرفقات (MIME فعلي، فحص أمني، وحدود فك الضغط) عند تفعيل رفع الملفات أو معالجة المرفقات.<br>• متصفح معزول عبر `Playwright Sandbox` (`60s / 512MB / 1 vCPU`) خلف `Egress Proxy`.<br>• المهام الطويلة في الخلفية والإشعارات الفورية. |
 | **خارج النطاق نهائياً (Out of Scope)** | • أي تحكم بالهاتف أو خدمات إمكانية الوصول (Accessibility) أو قراءة/بث الشاشة.<br>• أي عمليات دفع أو شراء مالي.<br>• تخزين كلمات المرور أو العمل كمدير أسرار للمستخدم.<br>• تنفيذ أوامر Shell حرة أو غير مقيدة.<br>• إرسال رسائل أو تنفيذ أفعال خارجية دون موافقة صريحة.<br>• تطبيقات iOS أو واجهة ويب مستقلة للمستخدم النهائي.<br>• وضع التشغيل المحلي الكامل بدون حساب أو إتاحة مفاتيح BYOK داخل التطبيق في MVP. |
 
@@ -54,7 +54,7 @@
 | **تقوية RLS (`SEC-01`)** | فصل دور التطبيق (`app_user`) بلا `SUPERUSER/BYPASSRLS` عن مالك الجداول (`db_owner`)، فرض `FORCE ROW LEVEL SECURITY`، معاملات قصيرة `SET LOCAL`، رفض بلا هوية، واختبار المالك و`SECURITY DEFINER` وViews وWorker. | منع تجاوز RLS عبر مالك الجدول أو تجمع الاتصالات أو استعلامات Worker أو دوال DB المرتفعة الصلاحية. | ملاحظة المراجعة `SEC-01` (P0). |
 | **الموافقات الذرية (`SEC-02`)** | حجز واستهلاك ذري في معاملة واحدة بـ `SELECT FOR UPDATE`، إضافة `idempotency_key`، توسيع `action_hash` لربط حساب الموصل والوجهة والمعاملات وإصدار مخطط الأداة، التحقق داخل Worker، وفحص TTL عند الاستهلاك الفعلي. | سد سباقات التزامن (TOCTOU) والتنفيذ المزدوج وتأخر العامل بعد انتهاء 300s أو تبديل الحساب/المخطط. | ملاحظة المراجعة `SEC-02` (P0). |
 | **تشديد Egress/SSRF (`SEC-03`)** | منع الاتصال المباشر من API/Worker/Sandbox شبكياً، حظر IPv4-mapped IPv6 وتمثيلات IP وIDN، فحص كل redirect من البداية، فحص TLS/Host/SNI، فحص MIME وحد 2MB بعد فك الضغط، وعزل DNS/Proxy عن الشبكات الإدارية وMetadata. | تغطية ثغرات التهريب عبر IPv6 المدمج، القنابل المضغوطة، إعادة التوجيه، وهجمات SNI/DNS. | ملاحظة المراجعة `SEC-03` (P0). |
-| **حسم عقد OIDC (`SEC-04`)** | إضافة `POST /v1/auth/oidc/start` وتوثيق مسؤولية PKCE: العميل يبدأ بمتصفح النظام والخادم يتولى تبادل `code` + `code_verifier` مع Google والتحقق من `state`/`nonce`/JWKS/`iss`/`aud`/`exp` ومنع إعادة الكود، وحصر `redirect_uri` وتجريد `device_id` من أي صفة إثبات هوية. | إزالة خلط المسؤوليات بين الهاتف والخادم ومنع إعادة استخدام رمز التفويض أو تمرير `id_token` غير متحقق. | ملاحظة المراجعة `SEC-04` (P0). |
+| **حسم عقد OIDC (`SEC-04`)** | Android Credential Manager يحصل على Google ID Token مستخدماً nonce أحادي الاستخدام من الخادم؛ يتحقق backend مباشرة عبر JWKS من `RS256` و`iss` والجمهور الدقيق و`exp`/`iat` و`sub` والبريد الموثق، ويستهلك `state` ذرياً. لا authorization-code redirect أو `client_secret`. | منع إعادة استخدام ID Token/nonce أو تمرير هوية غير متحقق منها، مع حفظ `device_id` كقيمة وصفية فقط. | ملاحظة المراجعة `SEC-04` (P0). |
 | **تدقيق `intent`/`outcome` (`SEC-05`)** | تسجيل `intent` قبل الأثر و`outcome` بعده مربوطين بـ `run_id`/`action_id`/`idempotency_key`، فصل أدوار القراءة/الإدراج/الإدارة ومنع `UPDATE/DELETE` لدور التطبيق، نسخة دورية لوجهة مستقلة محمية، معالجة «نجاح الفعل وفشل التدقيق» بحالة غير محسومة وإيقاف إعادة التنفيذ، وتوثيق حدود `append-only` بصدق. | منع فقدان أثر الأفعال الخارجية أو تكرارها عند فشل كتابة التدقيق بعد التنفيذ الفعلي، مع توصيف واقعي لحدود SQL. | ملاحظة المراجعة `SEC-05` (P0). |
 | **توسيع ضوابط P1 (`SEC-06..14`)** | إدماج حدود تزامن وإبطال SSE وملكية `run_events`، قفل تدوير `refresh` المتزامن، فحص الملفات (MIME فعلي وفك ضغط)، حصص `Model Gateway` الذرية، عزل حقن الويب، تقوية Android (`allowBackup`/`FLAG_SECURE`)، توثيق حدود anti-rollback بعد مسح البيانات، استثناءات حذف الحساب، وحدود إساءة استخدام API. | معالجة فجوات الموثوقية والسباقات والتسرب في عميل أندرويد وعمليات الحذف وحصص النماذج قبل الإصدار العام. | ملاحظات المراجعة `SEC-06..14` (P1). |
 | **معالجة التعارضات التحريرية** | إغلاق `ADR-001` (`X-SSE-Ticket`)، تثبيت مدة `ADR-002` (`24` ساعة)، توحيد `min_version_code` في كل الوثيقة، إضافة مخطط اعتماديات المهام، عزل تعديل `tools` بدور إداري منفصل، وتوثيق استثناءات الحذف. | إزالة التناقض بين الأقسام ورفع جاهزية الوثيقة للتنفيذ المباشر. | بند التعارضات التحريرية في المراجعة الخارجية. |
@@ -72,7 +72,7 @@
 | **الخادم الخلفي** | **Python FastAPI Modular Monolith** | وحدات نطاقية معزولة (`auth`, `chat`, `agent`, `policy`, `approvals`, `memory`, `gateway`, `audit`, `security_floor`) مع تواصل عبر واجهات خدمة داخلية فقط. |
 | **قاعدة البيانات والعزل** | **PostgreSQL + RLS مقوّى (`FORCE RLS` + فصل الأدوار)** | دور تطبيق `app_user` بلا `SUPERUSER` أو `BYPASSRLS` ومختلف عن مالك الجداول `db_owner`، مع `SET LOCAL` في معاملات قصيرة، ودور إداري منفصل لـ `tools` و`security_floor_state`. |
 | **المعالجة غير المتزامنة** | **Worker + Queue + Transactional Outbox** | عزل تنفيذ خطوات الوكيل خارج مسار HTTP، مع انتقال العامل إلى سياق المستخدم `SET LOCAL` بدور `app_user` عند معالجة بيانات أي مستخدم. |
-| **الهوية والمصادقة** | **Google OIDC + PKCE (تبادل خادمي) + جلسة Backend** | العميل يطلق المصادقة في متصفح النظام بـ `state`/`nonce`/`code_challenge`؛ الخادم يتبادل الكود ويتحقق من التوقيع والمزاعم ويصدر جلسة Nabdbot بتدوير ذري لـ `refresh_token`. |
+| **الهوية والمصادقة** | **Google Credential Manager + ID Token + جلسة Backend** | يُنشئ الخادم `state`/`nonce` أحاديي الاستخدام؛ يمرر Android nonce إلى Credential Manager ويرسل ID Token، ويتحقق backend من التوقيع والمزاعم ثم يصدر جلسة Nabdbot بتدوير ذري لـ `refresh_token`. |
 | **أمن الشبكة الخارجة** | **Egress Proxy مخصص ومعزول شبكياً** | حظر تام لأي اتصال مباشر من `api` و`worker` و`playwright`؛ فحص عميق لـ DNS/IP/Redirects/TLS-SNI/MIME/Decompression. |
 | **المتصفح المعزول (P1)** | **Playwright Sandbox** | تشغيل معزول (`60s / 512MB RAM / 1 vCPU`) يمر عبر `Egress Proxy` حصراً؛ غير مفعّل في MVP. |
 | **إدارة النماذج والكلفة** | **Model Gateway مركزي يملك السياسة والحصص** | **يملك `Model Gateway` داخل Nabdbot حصص الاستخدام الذرية (`usage_quotas`)، وسياسات التوجيه المجاني، ومنع الانتقال الصامت للمدفوع؛ وأي AI Gateway موجود مسبقاً يُدمج كـ `Adapter` تحته فقط** لتوحيد استدعاء المزودين دون أي صلاحية لاتخاذ قرار فوترة أو تجاوز حصة. |
@@ -86,7 +86,7 @@
 
 | المعرّف | المتطلب الوظيفي | الأولوية |
 | :--- | :--- | :--- |
-| **FR-01** | **المصادقة الإلزامية:** توجيه المستخدم غير المصادق إلى Google OIDC + PKCE عبر متصفح النظام، ومنع الوصول لأي شاشة محادثة أو ذاكرة قبل جلسة Backend صالحة، مع تنفيذ تبادل الكود والتحقق على الخادم. | P0 |
+| **FR-01** | **المصادقة الإلزامية:** استخدام Google Credential Manager للحصول على ID Token مع nonce أحادي الاستخدام، ومنع الوصول لأي شاشة محادثة أو ذاكرة قبل جلسة Backend صالحة والتحقق الخادمي من الهوية. | P0 |
 | **FR-02** | **إدارة الجلسات والتدوير الذري:** تجديد الجلسة عبر تدوير ذري (`SELECT FOR UPDATE`) لـ `refresh_token`، وإلغاء عائلة الرموز والجلسة عند إعادة الاستخدام، مع دعم إنهاء الجلسة الحالية أو جميع الجلسات. | P0 |
 | **FR-03** | **دعم RTL/LTR/BiDi:** عرض النصوص والقوائم ومحاذاة المحادثة باتجاه RTL للعربية وLTR للإنجليزية دون تداخل بصري في النصوص المختلطة. | P0 |
 | **FR-04** | **المحادثات المحفوظة:** حفظ المحادثات والرسائل في PostgreSQL واسترجاعها بترقيم صفحات (`cursor`) محدود السقف مع عزل تام عبر RLS. | P0 |
@@ -177,17 +177,14 @@
 * **فحص MIME وحد الحجم بعد فك الضغط:** التحقق من نوع MIME الفعلي للمحتوى المستلم مقابل قائمة بيضاء (مثل `text/html`, `text/plain`, `application/json`, `application/xhtml+xml` «مقترح»)، وفرض سقف `2MB` على البث المضغوط **وبعد فك الضغط** (`gzip`/`deflate`/`br`) مع حد نسبة ضغط `10:1` «مقترح» لمنع هجمات Zip-bomb.
 * **عزل DNS وProxy:** يستخدم `Egress Proxy` محلل DNS معزولاً خارجياً أو مقيداً لا يرى سجلات الشبكة الداخلية، ومعزولاً شبكياً عن شبكات الإدارة والحاويات وخدمات Metadata السحابية.
 
-### 6.4 عقد `OIDC` الكامل وتحديد مسؤوليات `PKCE` (`SEC-04` — P0)
-لإزالة أي خلط بين مسؤوليات الهاتف والخادم في تبادل الكود:
-1. **بدء المصادقة (`POST /v1/auth/oidc/start` «مقترح»):** يولّد الخادم تحدي مصادقة قصير الأجل (`ttl = 300s` «مقترح») في جدول `oidc_auth_challenges` يتضمن `state` و`nonce` عشوائيين مشفرين (`CSPRNG`)، ويرسل للمستخدم على أندرويد قيم `state` و`nonce` ومعرّف العميل العام المسجل و`redirect_uri` المعتمد.
-2. **توليد `PKCE` على أندرويد:** يولّد تطبيق أندرويد `code_verifier` عشوائياً محلياً ويحسب `code_challenge = S256(code_verifier)` ويفتح متصفح النظام (Custom Tabs) نحو Google Authorization Endpoint مع `state`, `nonce`, `code_challenge`, و`redirect_uri` المسجل بدقة.
-3. **تبادل الكود حصرياً على الخادم (`POST /v1/auth/oidc/exchange`):** عند عودة Google إلى التطبيق بـ `code` و`state` عبر `redirect_uri` المسجل، يرسل أندرويد `{ code, state, code_verifier, redirect_uri, device_id }` إلى الخادم؛ **لا يتصل الهاتف بنقطة token في Google أبداً، ولا يتضمن أي `client_secret`**.
-4. **تحقق الخادم الصارم:**
-   * التحقق من وجود `state` في `oidc_auth_challenges` وأنه غير مستخدم وغير منتهٍ، واستهلاكه ذرياً (`SELECT FOR UPDATE`) لمنع إعادة استخدام Authorization Code أو إعادة هجوم `state`.
-   * مطابقة `redirect_uri` حرفياً مع القائمة البيضاء المسجلة.
-   * يتبادل الخادم `code` + `code_verifier` مباشرة مع Google Token Endpoint عبر اتصال خادمي موثوق.
-   * يتحقق الخادم من `id_token` عبر **مفاتيح Google JWKS الموثقة** (التوقيع، `iss` = `https://accounts.google.com` أو `accounts.google.com`، `aud` = معرّف العميل المعتمد، `exp` و`iat`، و**مطابقة `nonce` حرفياً** مع المسجل في التحدي، و`email_verified = true`).
-5. **صفة `device_id`:** يُعدّ `device_id` **معرّفاً وصفياً لعرض الجلسات فقط وليس دليل هوية أو عامل مصادقة**؛ لا تُمنح أي صلاحية بناءً عليه وحده.
+### 6.4 عقد Google Credential Manager وID Token (`SEC-04` — P0)
+مسار تسجيل الدخول Sign-In فقط ويستخدم النطاقات `openid email profile`، دون Google API authorization أو browser callback.
+1. **إعداد Google Cloud:** أنشئ عميلين OAuth بالضبط: (1) عميل **Web application** واحد؛ معرّفه العام هو `GOOGLE_WEB_CLIENT_ID` على الخادم و`serverClientId` في Android، ويجب أن يتطابق تماماً مع `aud`. (2) عميل **Android** واحد مربوط بالحزمة `com.amnabd.nabdbot` وبـ SHA-1 لشهادة توقيع التطبيق. لا يلزم `client_secret` أو `redirect_uri`.
+2. **بدء المصادقة (`POST /v1/auth/oidc/start`):** ينشئ الخادم تحدياً قصير الأجل عبر CSPRNG ويخزن SHA-256 لـ`state` و`nonce` فقط؛ يعيد قيمتيهما للعميل مع TTL.
+3. **Credential Manager على Android:** يبني التطبيق `GetGoogleIdOption` باستخدام Web Client ID في `setServerClientId(...)` وnonce الخادمي في `setNonce(...)`؛ يرسل Credential Manager Google ID Token إلى التطبيق، بلا Custom Tabs أو scheme callback أو authorization code.
+4. **التبادل (`POST /v1/auth/oidc/exchange`):** يرسل التطبيق `{ id_token, state, device_id }`. يستهلك الخادم تحدي `state` ذرياً ولمرة واحدة قبل التحقق، ويقارن SHA-256 للـnonce الموقّع في ID Token بالـnonce hash المخزن لمنع إعادة استخدام التوكن أو nonce.
+5. **تحقق الخادم المباشر عبر Google JWKS:** يسمح بـ`RS256` فقط، ويشترط `iss` من مصدري Google، و`aud` كنص مطابق تماماً لـ`GOOGLE_WEB_CLIENT_ID`، و`exp`/`iat` صالحين، و`sub` غير فارغ، و`email_verified = true`، وnonce مطابق. بعد نجاح التحقق يصدر backend جلسة Nabdbot؛ تبقى ضوابط تدوير refresh-token وإبطال العائلة سارية.
+6. **صفة `device_id`:** يظل `device_id` معرّفاً وصفياً لعرض الجلسات وليس دليل هوية أو عامل مصادقة؛ لا تُمنح أي صلاحية بناءً عليه.
 
 ### 6.5 سجل التدقيق (`SEC-05` — P0)
 * **ثنائية `intent` و`outcome`:** لكل فعل خارجي أو حساس (المصادقة، الموافقات، استدعاءات الأدوات، تفعيل الذاكرة، حذف الحساب):
@@ -227,7 +224,7 @@ nabdbot/                                 # (تسمية المسارات «مقت
 │   ├── app/                             # نقطة الدخول، DI، التنقل، SecurityFloorGate، FLAG_SECURE
 │   ├── core/
 │   │   ├── network/                     # عميل REST، مدير X-SSE-Ticket، TLS 1.2+/1.3، X-App-Version-Code
-│   │   ├── auth/                        # Google OIDC + PKCE (Custom Tabs) + Keystore Session
+│   │   ├── auth/                        # Google Credential Manager + ID Token + Keystore Session
 │   │   ├── security/                    # التحقق من Ed25519 Security Floor + anti-rollback seq
 │   │   ├── ui/                          # نظام التصميم العربي RTL/LTR/BiDi
 │   │   └── model/                       # نماذج المجال المشتركة
@@ -282,7 +279,7 @@ nabdbot/                                 # (تسمية المسارات «مقت
 | :--- | :--- | :--- | :--- |
 | **`users`** | `id (UUID PK)`, `primary_email`, `display_name`, `preferred_locale ('ar'\|'en')`, `status ('active'\|'suspended'\|'deleted')`, `deleted_at`, `created_at`, `updated_at` | `UNIQUE(primary_email)`؛ فهرس `idx_users_status`. | `FORCE RLS`: `id = NULLIF(current_setting('app.current_user_id', true), '')::uuid` |
 | **`identities`** | `id (UUID PK)`, `user_id (FK -> users)`, `provider ('google')`, `provider_subject`, `email_verified (BOOL)`, `created_at` | `UNIQUE(provider, provider_subject)`؛ `CHECK (email_verified = true)`؛ فهرس `user_id`. | `FORCE RLS`: `user_id = ...` |
-| **`oidc_auth_challenges`** | `id (UUID PK)`, `state (TEXT UNIQUE)`, `nonce (TEXT)`, `redirect_uri`, `expires_at`, `consumed_at`, `created_at` | `CHECK (expires_at > created_at)`؛ فهرس `(state, expires_at)`. | جدول مصادقة قبل الهوية تديره وحدة `auth` بدور خدمة مصادقة مقيّد (حذف تلقائي بعد الانتهاء). |
+| **`oidc_auth_challenges`** | `id (UUID PK)`, `state_hash`, `nonce_hash`, `code_verifier_hash (nullable legacy)`, `code_challenge (nullable legacy)`, `redirect_uri (nullable legacy)`, `expires_at`, `consumed_at`, `created_at` | `CHECK (expires_at > created_at)`؛ قيد فريد لـ`state_hash` وفهرس انتهاء الصلاحية. | يخزن hash لـ`state`/`nonce` فقط؛ يستهلكه الخادم ذرياً لمرة واحدة. أعمدة PKCE/redirect متروكة للتوافق مع السجل القديم ولا تُستخدم في Credential Manager. |
 | **`sessions`** | `id (UUID PK)`, `user_id (FK -> users)`, `device_id`, `user_agent_summary`, `ip_hash`, `expires_at`, `revoked_at`, `created_at` | `CHECK (expires_at > created_at)`؛ فهرس `(user_id, revoked_at)`. | `FORCE RLS`: `user_id = ...` (`device_id` للعرض فقط). |
 | **`refresh_tokens`** | `id (UUID PK)`, `session_id (FK -> sessions)`, `user_id (FK -> users)`, `token_hash`, `family_id (UUID)`, `replaced_by_id`, `expires_at`, `used_at`, `revoked_at`, `created_at` | `UNIQUE(token_hash)`؛ فهرس `(family_id)`, `(user_id, expires_at)`. | `FORCE RLS`: `user_id = ...` (قفل `FOR UPDATE` أثناء التدوير). |
 | **`conversations`** | `id (UUID PK)`, `user_id (FK -> users)`, `title`, `default_mode ('discussion'\|'execute')`, `archived_at`, `deleted_at`, `created_at`, `updated_at` | `CHECK (default_mode IN ('discussion','execute'))`؛ فهرس `(user_id, updated_at DESC)`. | `FORCE RLS`: `user_id = ...` |
@@ -325,8 +322,8 @@ nabdbot/                                 # (تسمية المسارات «مقت
 
 | الفئة | الطريقة والمسار | جسم الطلب / الترويسات المختصرة | الاستجابة المختصرة وأكواد الحالة |
 | :--- | :--- | :--- | :--- |
-| **بدء OIDC** | `POST /v1/auth/oidc/start` «مقترح» | `{ "redirect_uri": "..." }` | `200`: `{ "state", "nonce", "client_id", "redirect_uri", "expires_in": 300 }` / `400` إذا لم يكن `redirect_uri` مسجلاً |
-| **تبادل OIDC** | `POST /v1/auth/oidc/exchange` | `{ "code", "state", "code_verifier", "redirect_uri", "device_id" }` | `200`: `{ "access_token", "refresh_token", "expires_in", "user" }` / `401` (رفض عند عدم تطابق `nonce`/`iss`/`aud`/`exp`/JWKS أو إعادة `code`) |
+| **بدء OIDC** | `POST /v1/auth/oidc/start` | `{}` | `201`: `{ "state", "nonce", "expires_in", "expires_at" }`؛ `503` عند غياب إعداد `GOOGLE_WEB_CLIENT_ID` أو تعذر إنشاء التحدي |
+| **تبادل OIDC** | `POST /v1/auth/oidc/exchange` | `{ "id_token", "state", "device_id" }` | `200`: `{ "token_type", "access_token", "refresh_token", "expires_in", "refresh_expires_at" }`؛ `401` عند تحدٍ مستهلك/منتهٍ أو رفض JWKS/`iss`/`aud`/`exp`/`iat`/`sub`/nonce/email |
 | **تجديد ذري** | `POST /v1/auth/refresh` | `{ "refresh_token": "..." }` | `200`: زوج رموز جديد (قفل `FOR UPDATE`) / `401 TOKEN_REUSE_DETECTED` (إبطال العائلة) |
 | **خروج** | `POST /v1/auth/logout` | `{ "refresh_token": "...", "all_sessions": false }` | `204 No Content` (يبطل الجلسة وتذاكر SSE النشطة فوراً) |
 | **Security Floor** | `GET /v1/security-floor` | ترويسة `X-App-Version-Code` (اختياري/موصى به) | `200`: `{ "seq", "min_version_code", "valid_until", "key_id", "payload", "signature" }` / `426` عند فرض الترقية الخادمية |
@@ -358,7 +355,7 @@ nabdbot/                                 # (تسمية المسارات «مقت
 | رقم PR | النطاق الأمني | المهام التقنية المغلقة في الـ PR | الاعتماديات | بوابة التحقق الخاصة |
 | :--- | :--- | :--- | :--- | :--- |
 | **PR-1** | **`SEC-01` تقوية RLS وفصل الأدوار** | إنشاء `db_owner` و`app_user` (بلا `BYPASSRLS`) و`admin_role` و`audit_reader`/`audit_admin`؛ تفعيل `FORCE RLS` على كل جداول المستخدمين؛ فرض معاملات `SET LOCAL` قصيرة ورفض غياب الهوية؛ حصر تعديل `tools` و`security_floor_state` بـ `admin_role`؛ مراجعة Views و`SECURITY DEFINER` وWorker. | — | اختبار Postgres حقيقي + `TC-SEC-01..04`, `TC-SEC-36`. |
-| **PR-2** | **`SEC-04` + `SEC-07` عقد OIDC وتدوير الجلسات الذري** | إضافة `POST /v1/auth/oidc/start` وتشديد `exchange` (تبادل خادمي مع Google، JWKS، `iss/aud/exp/nonce`، استهلاك ذري لـ `state`/منع إعادة `code`، حصر `redirect_uri`، تجريد `device_id`)؛ تنفيذ `FOR UPDATE` في تدوير `refresh_token` وإبطال العائلة. | `PR-1` | اختبارات OIDC/JWKS + التزامن + `TC-SEC-33`, `TC-SEC-39`, `TC-SEC-42`. |
+| **PR-2** | **`SEC-04` + `SEC-07` عقد OIDC وتدوير الجلسات الذري** | إضافة `POST /v1/auth/oidc/start` وإدخال Android Credential Manager ID Token؛ تحقق JWKS و`RS256` و`iss/aud/exp/iat/nonce/email`، استهلاك ذري لـ`state` ومنع replay، وتجريد `device_id`؛ تنفيذ `FOR UPDATE` في تدوير `refresh_token` وإبطال العائلة. | `PR-1` | اختبارات OIDC/JWKS + التزامن + `TC-SEC-33`, `TC-SEC-39`, `TC-SEC-42`. |
 | **PR-3** | **`SEC-02` + `SEC-09` الموافقات الذرية وحصص `Model Gateway`** | معاملة `SELECT FOR UPDATE` في العامل للموافقات؛ فحص TTL عند الاستهلاك؛ `idempotency_key` فريد؛ تضمين `connector_account_id`/`destination`/`tool_schema_version` في `action_hash`؛ جمود `approved_payload_snapshot`؛ حصص `usage_quotas` ذرية وربط أي AI Gateway كـ Adapter فقط. | `PR-1` | اختبارات السباق والتزامن + `TC-SEC-16..18`, `TC-SEC-32`, `TC-SEC-37`, `TC-SEC-44`. |
 | **PR-4** | **`SEC-03` + `SEC-08` + `SEC-10` تشديد `Egress Proxy` وعزل التوجيهات** | حظر الشبكة المباشرة من API/Worker/Sandbox؛ حظر IPv4-mapped IPv6 وalternative IPs وIDN؛ إعادة فحص كل redirect؛ تحقق TLS/SNI؛ فحص MIME وحد 2MB بعد فك الضغط؛ عزل DNS/Proxy عن الشبكات الإدارية وMetadata؛ تغليف محتوى الويب (`untrusted_data`) ومنع تسميم السياق. | `PR-1` | محاكاة SSRF/DNS/Zip-bomb/Prompt-Injection + `TC-SEC-09..15`, `TC-SEC-19..21`, `TC-SEC-38`, `TC-SEC-43`, `TC-SEC-45`. |
 | **PR-5** | **`SEC-05` + `SEC-06` + `SEC-13` + `SEC-14` التدقيق وSSE والحذف وحدود API** | ثنائية `intent`/`outcome` في `audit_log` وربط `run/action/idempotency` ومنع `UPDATE/DELETE` لـ `app_user`، وتصدير دوري لوجهة مستقلة، وحالة `unresolved_audit_state`؛ حدود وتذاكر وإبطال SSE؛ `DELETE /v1/account` مع tombstone واستثناءات الاحتفاظ؛ حدود المعدل والحجم والصفحات والتزامن. | `PR-1`, `PR-2`, `PR-3` | اختبارات فشل التدقيق بعد الأثر + `TC-SEC-22..24`, `TC-SEC-31`, `TC-SEC-40`, `TC-SEC-41`, `TC-SEC-47`, `TC-SEC-48`. |
@@ -388,7 +385,7 @@ flowchart LR
   REL02 --> AUTH01["AUTH-01 / PR-1: الجداول وRLS والأدوار"]
   AUTH01 --> AUTH02["AUTH-02 / PR-2: OIDC خادمي"]
   AUTH02 --> AUTH03["AUTH-03 / PR-2: تدوير Refresh ذري"]
-  AUTH02 --> AUTH04["AUTH-04: أندرويد Custom Tabs وKeystore"]
+  AUTH02 --> AUTH04["AUTH-04: أندرويد Credential Manager وKeystore"]
 
   AUTH01 --> CHAT01["CHAT-01: المحادثات والرسائل"]
   AUTH04 --> CHAT02["CHAT-02: واجهة Compose RTL/LTR"]
@@ -479,7 +476,7 @@ flowchart LR
 | **TC-SEC-36** | تقوية RLS (`SEC-01`) | اختبار صلاحيات `app_user` مقابل `db_owner` و`FORCE RLS`، وغياب `SET LOCAL app.current_user_id`، وفحص `Views` و`SECURITY DEFINER` و`Worker` | رفض صريح عند غياب الهوية؛ 0 تسرب عبر Views أو `SECURITY DEFINER` أو Worker؛ `app_user` بلا `BYPASSRLS`. |
 | **TC-SEC-37** | الموافقات الذرية (`SEC-02`) | تنافس عاملين متزامنين (`SELECT FOR UPDATE`) على موافقة واحدة، وموافقة نُقر عليها عند `299s` لكن Worker استلمها عند `305s`، وتبديل `tool_schema_version` | استهلاك وحيد بالـ `idempotency_key`؛ رفض العامل للموافقة المنتهية وقت الاستهلاك (`APPROVAL_EXPIRED`)؛ ورفض اختلاف إصدار المخطط. |
 | **TC-SEC-38** | Egress المتقدم (`SEC-03`) | محاولات `::ffff:127.0.0.1`، عناوين IP عشري/ثماني/ست عشري، نطاق IDN مخادع، شهادة TLS/SNI غير مطابقة، ومحتوى مضغوط `100KB` يتمدد إلى `5MB` | رفض فوري لجميع التمثيلات والمحاولات، وإسقاط البث فور تجاوز حد `2MB` بعد فك الضغط؛ التحقق من عدم إمكانية اتصال API/Worker/Sandbox مباشرة. |
-| **TC-SEC-39** | عقد OIDC (`SEC-04`) | تمرير `nonce` خاطئ، `iss`/`aud` غير مطابقين، `exp` منتهٍ، توقيع JWKS مزور، إعادة استخدام `code`، `redirect_uri` غير مسجل، وتزوير `device_id` | رفض كامل بـ `401`، استهلاك أحادي لـ `state`/`code`، وإثبات أن `device_id` لا يمنح أي وصول. |
+| **TC-SEC-39** | عقد OIDC (`SEC-04`) | تمرير nonce مفقود أو معاد الاستخدام، `iss`/`aud` غير مطابقين، `exp` منتهٍ، توقيع JWKS مزور، `sub` غائب أو `device_id` مزور | رفض كامل بـ`401`، استهلاك أحادي لـ`state`/nonce، وإثبات أن `device_id` لا يمنح أي وصول. |
 | **TC-SEC-40** | تدقيق `intent/outcome` (`SEC-05`) | محاولة `app_user` تنفيذ `UPDATE`/`DELETE` على `audit_log`؛ ومحاكاة نجاح فعل خارجي ثم فشل تسجيل `outcome` | رفض SQL للتعديل/الحذف؛ ووسم التشغيل بـ `unresolved_audit_state` مع قفل `idempotency_key` ومنع إعادة التنفيذ تلقائياً. |
 | **TC-SEC-41** | حدود وملكية SSE (`SEC-06`) | فتح اتصال SSE رابع للمستخدم (تجاوز `3`)، استخدام تذكرة بعد `logout` أو `cancel`، ومحاولة قراءة أحداث عبر `Last-Event-ID` لـ `run_id` يخص مستخدماً آخر | رفض `429` لتجاوز التزامن، إبطال فوري للتذاكر بعد الخروج/الإلغاء، و0 أحداث مسربة عبر `Last-Event-ID`. |
 | **TC-SEC-42** | تدوير متزامن (`SEC-07`) | إرسال طلبَي `POST /v1/auth/refresh` متزامنين بالضبط بنفس `refresh_token` | القفل الذري يمنع إصدار رمزين صالحيْن؛ ينجح طلب واحد فقط، أو يبطل الثاني العائلة كاملة دون حالة وسطى. |
@@ -506,7 +503,7 @@ flowchart LR
 ## 12. معايير قبول MVP الثلاثة عشر ومؤشرات النجاح
 
 ### 12.1 معايير قبول MVP (13 شرطاً ملزماً)
-1. **مصادقة OIDC كاملة بتبادل خادمي:** نجاح تسجيل الدخول بـ Google OIDC + PKCE، وتدوير `refresh_token` ذرياً، وإبطال العائلة عند إعادة الاستخدام.
+1. **مصادقة Google Credential Manager كاملة:** نجاح ID-token sign-in والتحقق المباشر من JWKS/nonce، وتدوير `refresh_token` ذرياً، وإبطال العائلة عند إعادة الاستخدام.
 2. **واجهة عربية RTL/LTR/BiDi نظيفة:** سلامة العرض على شاشات أندرويد دون تداخل نصوص.
 3. **محادثات وبث SSE محكوم:** حفظ الرسائل واستعادتها، وبث عبر `X-SSE-Ticket` (30s استخدام واحد)، نبض 15s، إعادة اتصال 1–30s (5 محاولات)، وسقف تزامن وملكية أحداث.
 4. **عزل RLS مقوّى وفرض `discussion`/`execute`:** إثبات `FORCE RLS` بدور `app_user` ومنع أي أداة جانبية في `discussion` عبر `Policy Engine`.
@@ -557,7 +554,7 @@ flowchart LR
 ## 14. المراجع الهندسية وبوابة الانطلاق (`Go / No-Go Gate`)
 
 ### 14.1 المراجع الهندسية المعيارية
-* **المصادقة:** OAuth 2.0 for Native Apps (RFC 8252)، PKCE (RFC 7636)، OpenID Connect Core 1.0.
+* **المصادقة:** [Android Credential Manager sign-in](https://developer.android.com/identity/sign-in/credential-manager-siwg-implementation)، [Google `GetGoogleIdOption` reference](https://developers.google.com/identity/android-credential-manager/android/reference/kotlin/com/google/android/libraries/identity/googleid/GetGoogleIdOption)، [Google ID-token verification](https://developers.google.com/identity/sign-in/android/authorize-access)، وOpenID Connect Core 1.0.
 * **التشفير والتوقيع:** Ed25519 (RFC 8032) لتوقيع `Security Floor`، وSHA-256 Canonical JSON لبصمة `action_hash`.
 * **عزل البيانات:** توثيق PostgreSQL الرسمي لـ Row-Level Security (`FORCE ROW LEVEL SECURITY` و`security_invoker` Views).
 * **البث الشبكي:** مواصفات W3C/WHATWG Server-Sent Events (SSE).

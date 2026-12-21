@@ -7,7 +7,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.browser.customtabs.CustomTabsIntent
+import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -37,17 +37,13 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import com.amnabd.nabdbot.data.BackendSettings
+import com.amnabd.nabdbot.data.AndroidGoogleIdTokenProvider
 import com.amnabd.nabdbot.data.NabdbotApi
-import com.amnabd.nabdbot.data.OIDC_REDIRECT_URI
-import com.amnabd.nabdbot.data.OidcCallbackException
-import com.amnabd.nabdbot.data.OidcCallbackFailure
-import com.amnabd.nabdbot.data.Pkce
-import com.amnabd.nabdbot.data.PendingOidcFlow
+import com.amnabd.nabdbot.data.OidcSignInFlow
 import com.amnabd.nabdbot.data.SecureSessionStore
 import com.amnabd.nabdbot.data.SecurityFloorStore
 import com.amnabd.nabdbot.data.ApiSecurityPolicy
 import com.amnabd.nabdbot.data.UserSession
-import com.amnabd.nabdbot.data.validateAndClearOidcCallback
 import com.amnabd.nabdbot.ui.screens.ApprovalScreen
 import com.amnabd.nabdbot.ui.screens.ChatScreen
 import com.amnabd.nabdbot.ui.screens.MemoryScreen
@@ -55,6 +51,7 @@ import com.amnabd.nabdbot.ui.screens.OnboardingScreen
 import com.amnabd.nabdbot.ui.screens.SettingsScreen
 import com.amnabd.nabdbot.ui.theme.NabdbotTheme
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.net.URI
 import java.util.UUID
@@ -129,7 +126,6 @@ class MainActivity : ComponentActivity() {
                 onUpdate = ::openUpdatePage
             )
         }
-        handleAuthIntent(intent)
         lifecycleScope.launch {
             while (true) {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -144,12 +140,6 @@ class MainActivity : ComponentActivity() {
                 kotlinx.coroutines.delay(1_000L)
             }
         }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleAuthIntent(intent)
     }
 
     private fun saveBackendUrl(value: String): Boolean {
@@ -175,51 +165,27 @@ class MainActivity : ComponentActivity() {
         signInLoading.value = true
         signInError.value = null
         oidcStartJob = lifecycleScope.launch {
-            val verifier = runCatching { Pkce.createVerifier() }.getOrNull()
-            if (verifier == null) {
-                secureSessionStore.clearPendingFlow()
-                signInLoading.value = false
-                signInError.value = "تعذّر تجهيز تسجيل الدخول الآمن."
-                return@launch
-            }
-            val startResult = NabdbotApi.startOidc(
-                baseUrl = baseUrl,
-                redirectUri = OIDC_REDIRECT_URI,
-                codeChallenge = Pkce.challenge(verifier)
-            )
-            val start = startResult.getOrNull()
-            if (start == null) {
-                secureSessionStore.clearPendingFlow()
-                signInLoading.value = false
-                signInError.value = startResult.exceptionOrNull()?.message
-                    ?: "تعذّر بدء تسجيل الدخول. أعد المحاولة."
-                return@launch
-            }
-            if (!signInLoading.value) {
-                secureSessionStore.clearPendingFlow()
-                return@launch
-            }
-            val pending = PendingOidcFlow(
-                state = start.state,
-                codeVerifier = verifier,
-                redirectUri = OIDC_REDIRECT_URI,
-                expiresAtEpochMillis = System.currentTimeMillis() + start.expiresInSeconds * 1_000L
-            )
-            if (!secureSessionStore.savePendingFlow(pending)) {
-                secureSessionStore.clearPendingFlow()
-                signInLoading.value = false
-                signInError.value = "تعذّر حفظ حالة تسجيل الدخول بأمان."
-                return@launch
-            }
             try {
-                CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(
-                    this@MainActivity,
-                    Uri.parse(start.authorizationUrl)
+                val flow = OidcSignInFlow(
+                    serverClientId = BuildConfig.GOOGLE_WEB_CLIENT_ID,
+                    start = { NabdbotApi.startOidc(baseUrl) },
+                    credentialProvider = AndroidGoogleIdTokenProvider(this@MainActivity),
+                    exchange = { idToken, state, deviceId ->
+                        NabdbotApi.exchangeOidc(baseUrl, idToken, state, deviceId)
+                    },
+                    sessionStore = secureSessionStore
                 )
+                val session = flow.signIn()
+                sessionState.value = session
+                signInError.value = null
+            } catch (_: GetCredentialCancellationException) {
+                signInError.value = "تم إلغاء تسجيل الدخول."
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
-                secureSessionStore.clearPendingFlow()
+                signInError.value = "تعذّر إكمال تسجيل الدخول الآمن. أعد المحاولة."
+            } finally {
                 signInLoading.value = false
-                signInError.value = "تعذّر فتح المتصفح. تحقق من وجود متصفح وأعد المحاولة."
             }
         }
     }
@@ -230,71 +196,6 @@ class MainActivity : ComponentActivity() {
         secureSessionStore.clearPendingFlow()
         signInLoading.value = false
         signInError.value = "تم إلغاء تسجيل الدخول."
-    }
-
-    private fun handleAuthIntent(intent: Intent?) {
-        val callbackUri = intent?.data ?: return
-        if (callbackUri.scheme != URI(OIDC_REDIRECT_URI).scheme ||
-            callbackUri.path != URI(OIDC_REDIRECT_URI).path
-        ) return
-
-        val pending = secureSessionStore.readPendingFlow()
-        signInLoading.value = true
-        signInError.value = null
-        val callback = try {
-            validateAndClearOidcCallback(
-                rawCallback = callbackUri.toString(),
-                pending = pending,
-                clearPending = secureSessionStore::clearPendingFlow
-            )
-        } catch (error: OidcCallbackException) {
-            signInLoading.value = false
-            signInError.value = when (error.failure) {
-                OidcCallbackFailure.CANCELLED -> "تم إلغاء تسجيل الدخول."
-                OidcCallbackFailure.EXPIRED -> "انتهت صلاحية محاولة تسجيل الدخول. ابدأ من جديد."
-                else -> "تعذّر التحقق من استجابة تسجيل الدخول. ابدأ من جديد."
-            }
-            return
-        }
-        val flow = pending ?: run {
-            signInLoading.value = false
-            signInError.value = "لا توجد محاولة تسجيل دخول معلّقة. ابدأ من جديد."
-            return
-        }
-        lifecycleScope.launch {
-            val deviceId = secureSessionStore.getOrCreateDeviceId()
-            val exchange = NabdbotApi.exchangeOidc(
-                baseUrl = backendSettings.baseUrl,
-                code = callback.code,
-                state = callback.state,
-                codeVerifier = flow.codeVerifier,
-                redirectUri = flow.redirectUri,
-                deviceId = deviceId
-            )
-            val tokens = exchange.getOrNull()
-            if (tokens == null) {
-                signInLoading.value = false
-                signInError.value = exchange.exceptionOrNull()?.message
-                    ?: "تعذّر إكمال تسجيل الدخول. أعد المحاولة."
-                return@launch
-            }
-            val session = UserSession(
-                accessToken = tokens.accessToken,
-                refreshToken = tokens.refreshToken,
-                expiresAtEpochMillis = System.currentTimeMillis() + tokens.expiresInSeconds * 1_000L,
-                refreshExpiresAt = tokens.refreshExpiresAt,
-                deviceId = deviceId
-            )
-            if (!secureSessionStore.saveSession(session)) {
-                secureSessionStore.clear()
-                signInLoading.value = false
-                signInError.value = "تعذّر حفظ الجلسة الآمنة على هذا الجهاز."
-                return@launch
-            }
-            sessionState.value = session
-            signInLoading.value = false
-            signInError.value = null
-        }
     }
 
     private fun logout() {

@@ -24,7 +24,6 @@ from app.core.config import Settings  # noqa: E402
 from app.core.oidc import (  # noqa: E402
     GoogleOIDCClient,
     OIDCValidationError,
-    pkce_s256,
 )
 from app.core.timings import load_timings  # noqa: E402
 from app.modules.gateway.client import GatewayError, ModelGateway  # noqa: E402
@@ -77,7 +76,7 @@ def _client(jwk: dict[str, Any]) -> GoogleOIDCClient:
         return {"keys": [jwk]}
 
     return GoogleOIDCClient(
-        Settings(app_env="test", oidc_client_id=CLIENT_ID),
+        Settings(app_env="test", google_web_client_id=CLIENT_ID),
         jwks_loader=load,
         clock=lambda: NOW,
     )
@@ -87,14 +86,13 @@ def _signed_token(algorithm: str, private_key: Any, claims: dict[str, Any]) -> s
     return jwt.encode(claims, private_key, algorithm=algorithm, headers={"kid": "test-key"})
 
 
-@pytest.mark.parametrize("algorithm", ["RS256", "ES256"])
-def test_verifies_google_id_tokens_offline_for_supported_algorithms(algorithm: str) -> None:
-    private_key, jwk = _key_and_jwk(algorithm)
+def test_verifies_google_rs256_id_token_offline_with_exact_nonce_audience_and_issuer() -> None:
+    private_key, jwk = _key_and_jwk("RS256")
     client = _client(jwk)
     claims = _claims()
     async def verify() -> dict[str, Any]:
         return await client.verify_id_token(
-            _signed_token(algorithm, private_key, claims),
+            _signed_token("RS256", private_key, claims),
             nonce_hash=hashlib.sha256(NONCE.encode()).hexdigest(),
         )
 
@@ -108,11 +106,14 @@ def test_verifies_google_id_tokens_offline_for_supported_algorithms(algorithm: s
     [
         {"nonce": "incorrect-nonce"},
         {"aud": "different-client"},
+        {"aud": [CLIENT_ID, "another-client"]},
         {"iss": "https://accounts.example.invalid"},
         {"exp": int(NOW.timestamp())},
+        {"iat": int(NOW.timestamp()) + 61},
+        {"sub": ""},
         {"email_verified": False},
     ],
-    ids=["nonce", "audience", "issuer", "expired-exp", "unverified-email"],
+    ids=["nonce", "audience", "multiple-audiences", "issuer", "expired-exp", "future-iat", "missing-sub", "unverified-email"],
 )
 def test_rejects_invalid_google_id_token_claims(overrides: dict[str, Any]) -> None:
     private_key, jwk = _key_and_jwk("RS256")
@@ -127,12 +128,25 @@ def test_rejects_invalid_google_id_token_claims(overrides: dict[str, Any]) -> No
     asyncio.run(verify())
 
 
-def test_pkce_s256_rfc7636_vector_and_validation() -> None:
-    verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-    assert pkce_s256(verifier) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-    for invalid in ("short", "x" * 129, "a" * 42, "a" * 43 + "+"):
-        with pytest.raises(OIDCValidationError):
-            pkce_s256(invalid)
+def test_rejects_missing_nonce_and_non_rs256_signature_algorithm() -> None:
+    rsa_key, rsa_jwk = _key_and_jwk("RS256")
+    client = _client(rsa_jwk)
+    claims = _claims()
+    claims.pop("nonce")
+    missing_nonce = _signed_token("RS256", rsa_key, claims)
+
+    ec_key, ec_jwk = _key_and_jwk("ES256")
+    ec_client = _client(ec_jwk)
+    es256_token = _signed_token("ES256", ec_key, _claims())
+
+    async def verify() -> None:
+        for provider, token in ((client, missing_nonce), (ec_client, es256_token)):
+            with pytest.raises(OIDCValidationError):
+                await provider.verify_id_token(
+                    token, nonce_hash=hashlib.sha256(NONCE.encode()).hexdigest()
+                )
+
+    asyncio.run(verify())
 
 
 class _SlowByteStream(httpx.AsyncByteStream):
@@ -195,7 +209,7 @@ def test_stream_byte_limit_cuts_off_cumulative_response() -> None:
 
 
 def test_oidc_and_gateway_require_the_backend_proxy_for_real_networks() -> None:
-    settings = Settings(app_env="test", oidc_client_id=CLIENT_ID, nomask_api_key="offline-key")
+    settings = Settings(app_env="test", google_web_client_id=CLIENT_ID, nomask_api_key="offline-key")
     oidc = GoogleOIDCClient(settings)
     timings = load_timings(REPO_ROOT / "config" / "timings.json")
     gateway = ModelGateway(settings, timings)
@@ -208,7 +222,7 @@ def test_oidc_and_gateway_require_the_backend_proxy_for_real_networks() -> None:
 
     proxied = Settings(
         app_env="test",
-        oidc_client_id=CLIENT_ID,
+        google_web_client_id=CLIENT_ID,
         nomask_api_key="offline-key",
         egress_proxy_url="http://egress-proxy-backend:3128",
     )

@@ -76,13 +76,10 @@ NABDBOT_WORKER_EGRESS_PROXY_URL=http://egress-proxy-worker:3129
 NOMASK_API_KEY=local-smoke-placeholder-not-a-provider-credential
 NOMASK_MODEL=solar-mini-4-5
 NOMASK_BASE_URL=https://api.nomask.ai/v1
-NABDBOT_OIDC_CLIENT_ID=local-smoke-placeholder.apps.googleusercontent.com
-NABDBOT_OIDC_CLIENT_SECRET=local-smoke-placeholder-not-a-client-secret
-NABDBOT_OIDC_REDIRECT_URIS=https://localhost/replace-with-registered-redirect-uri
+# Replace with the public Web OAuth client ID before using Google sign-in.
+GOOGLE_WEB_CLIENT_ID=replace-with-web-client.apps.googleusercontent.com
 NABDBOT_OIDC_ISSUER=https://accounts.google.com
 NABDBOT_OIDC_JWKS_URI=https://www.googleapis.com/oauth2/v3/certs
-NABDBOT_OIDC_AUTHORIZATION_URI=https://accounts.google.com/o/oauth2/v2/auth
-NABDBOT_OIDC_TOKEN_URI=https://oauth2.googleapis.com/token
 NABDBOT_JWT_SECRET=$jwt_secret
 NABDBOT_JWT_ISSUER=nabdbot-api
 NABDBOT_JWT_AUDIENCE=nabdbot-client

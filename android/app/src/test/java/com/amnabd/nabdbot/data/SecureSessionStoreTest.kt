@@ -3,6 +3,8 @@ package com.amnabd.nabdbot.data
 import com.amnabd.nabdbot.NabdbotDestination
 import com.amnabd.nabdbot.isDeveloperCredentialEnabled
 import com.amnabd.nabdbot.sessionGateDestination
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -47,24 +49,6 @@ internal class TestSessionCipher : SessionCipher {
 
 class SecureSessionStoreTest {
     @Test
-    fun pkceMatchesRfc7636S256Vector() {
-        val verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
-        assertEquals(
-            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
-            Pkce.challenge(verifier)
-        )
-    }
-
-    @Test
-    fun pkceVerifierHasSufficientEntropyAndOnlyUnreservedCharacters() {
-        val verifier = Pkce.createVerifier()
-        assertEquals(43, verifier.length)
-        assertTrue(verifier.matches(Regex("^[A-Za-z0-9_-]{43}$")))
-        assertFalse(verifier == Pkce.createVerifier())
-        assertEquals(43, Pkce.challenge(verifier).length)
-    }
-
-    @Test
     fun encryptedStoreRoundTripsSessionAndKeepsPlaintextOutOfStorage() {
         val storage = MemoryEncryptedSessionStorage()
         val store = SecureSessionStore(storage, TestSessionCipher())
@@ -74,6 +58,40 @@ class SecureSessionStoreTest {
         assertFalse(storage.ciphertext.orEmpty().contains(session.accessToken))
         assertFalse(storage.ciphertext.orEmpty().contains(session.refreshToken))
         assertEquals(session, store.readSession())
+    }
+
+    @Test
+    fun pendingServerNonceIsPersistedEncryptedAndCanBeClearedWithoutLosingSession() {
+        val storage = MemoryEncryptedSessionStorage()
+        val store = SecureSessionStore(storage, TestSessionCipher())
+        val session = sampleSession()
+        val pending = PendingOidcFlow(
+            state = "server-state-value-123456",
+            nonce = "server-nonce-value-abcdef012345",
+            expiresAtEpochMillis = 5_000L
+        )
+
+        assertTrue(store.saveSession(session))
+        assertTrue(store.savePendingFlow(pending))
+        assertFalse(storage.ciphertext.orEmpty().contains(pending.state))
+        assertFalse(storage.ciphertext.orEmpty().contains(pending.nonce))
+        assertEquals(pending, store.readPendingFlow())
+
+        store.clearPendingFlow(pending.state)
+
+        assertNull(store.readPendingFlow())
+        assertEquals(session, store.readSession())
+    }
+
+    @Test
+    fun clearPendingFlowForOlderChallengeDoesNotRemoveNewerChallenge() {
+        val store = SecureSessionStore(MemoryEncryptedSessionStorage(), TestSessionCipher())
+        val newer = PendingOidcFlow("new-state-value-123456", "new-nonce-value-abcdef", 5_000L)
+        assertTrue(store.savePendingFlow(newer))
+
+        store.clearPendingFlow("old-state-value-123456")
+
+        assertEquals(newer, store.readPendingFlow())
     }
 
     @Test
@@ -106,53 +124,110 @@ class SecureSessionStoreTest {
     }
 
     @Test
-    fun mismatchedCallbackStateIsRejectedAndPendingStateIsCleared() {
-        val (store, _) = storeWithPendingFlow()
-
-        val failure = assertThrows(OidcCallbackException::class.java) {
-            validateAndClearOidcCallback(
-                "com.nabdbot.app:/oauth2redirect?code=secret-code&state=wrong-state",
-                store.readPendingFlow(),
-                store::clearPendingFlow,
-                nowEpochMillis = 1_000L
-            )
-        }
-
-        assertEquals(OidcCallbackFailure.STATE_INVALID, failure.failure)
-        assertNull(store.readPendingFlow())
-    }
-
-    @Test
-    fun callbackWithoutCodeIsRejectedAndPendingStateIsCleared() {
-        val (store, _) = storeWithPendingFlow()
-
-        val failure = assertThrows(OidcCallbackException::class.java) {
-            validateAndClearOidcCallback(
-                "com.nabdbot.app:/oauth2redirect?state=server-state-value-123456",
-                store.readPendingFlow(),
-                store::clearPendingFlow,
-                nowEpochMillis = 1_000L
-            )
-        }
-
-        assertEquals(OidcCallbackFailure.CODE_MISSING, failure.failure)
-        assertNull(store.readPendingFlow())
-    }
-
-    @Test
-    fun validCallbackReturnsCodeAndClearsPendingState() {
-        val (store, flow) = storeWithPendingFlow()
-
-        val callback = validateAndClearOidcCallback(
-            "com.nabdbot.app:/oauth2redirect?code=auth-code&state=${flow.state}",
-            store.readPendingFlow(),
-            store::clearPendingFlow,
-            nowEpochMillis = 1_000L
+    fun signInFlowWiresWebClientIdAndServerNonceExchangesIdTokenAndPersistsSession() = runBlocking {
+        val storage = MemoryEncryptedSessionStorage()
+        val store = SecureSessionStore(storage, TestSessionCipher())
+        val state = "server-state-value-123456"
+        val nonce = "server-nonce-value-abcdef012345"
+        val idToken = "signed-google-id-token"
+        var requestedClientId: String? = null
+        var requestedNonce: String? = null
+        var exchangedToken: String? = null
+        var exchangedState: String? = null
+        var exchangedDeviceId: String? = null
+        val now = 10_000L
+        val flow = OidcSignInFlow(
+            serverClientId = "web-client.apps.googleusercontent.com",
+            start = { Result.success(OidcStartResponse(state, nonce, 300L)) },
+            credentialProvider = GoogleIdTokenProvider { clientId, requestNonce ->
+                requestedClientId = clientId
+                requestedNonce = requestNonce
+                assertEquals(nonce, store.readPendingFlow()?.nonce)
+                idToken
+            },
+            exchange = { token, receivedState, deviceId ->
+                exchangedToken = token
+                exchangedState = receivedState
+                exchangedDeviceId = deviceId
+                Result.success(
+                    OidcTokenResponse(
+                        accessToken = "access-token",
+                        expiresInSeconds = 900,
+                        refreshToken = "refresh-token",
+                        refreshExpiresAt = "2030-01-01T00:00:00Z"
+                    )
+                )
+            },
+            sessionStore = store,
+            deviceId = { "device-test" },
+            nowEpochMillis = { now }
         )
 
-        assertEquals("auth-code", callback.code)
-        assertEquals(flow.state, callback.state)
+        val session = flow.signIn()
+
+        assertEquals("web-client.apps.googleusercontent.com", requestedClientId)
+        assertEquals(nonce, requestedNonce)
+        assertEquals(idToken, exchangedToken)
+        assertEquals(state, exchangedState)
+        assertEquals("device-test", exchangedDeviceId)
+        assertEquals("access-token", session.accessToken)
+        assertEquals(session, store.readSession())
         assertNull(store.readPendingFlow())
+        assertFalse(storage.ciphertext.orEmpty().contains(idToken))
+    }
+
+    @Test
+    fun signInCancellationClearsOnlyItsPendingChallenge() {
+        val store = SecureSessionStore(MemoryEncryptedSessionStorage(), TestSessionCipher())
+        val flow = OidcSignInFlow(
+            serverClientId = "web-client.apps.googleusercontent.com",
+            start = {
+                Result.success(
+                    OidcStartResponse(
+                        "cancel-state-value-123456",
+                        "cancel-nonce-value-abcdef0123",
+                        300L
+                    )
+                )
+            },
+            credentialProvider = GoogleIdTokenProvider { _, _ ->
+                throw CancellationException("User cancelled Credential Manager")
+            },
+            exchange = { _, _, _ -> error("exchange must not run after cancellation") },
+            sessionStore = store
+        )
+
+        assertThrows(CancellationException::class.java) { runBlocking { flow.signIn() } }
+        assertNull(store.readPendingFlow())
+        assertNull(store.readSession())
+    }
+
+    @Test
+    fun signInBackendErrorClearsPendingChallengeAndDoesNotPersistSession() {
+        val store = SecureSessionStore(MemoryEncryptedSessionStorage(), TestSessionCipher())
+        val flow = OidcSignInFlow(
+            serverClientId = "web-client.apps.googleusercontent.com",
+            start = {
+                Result.success(
+                    OidcStartResponse(
+                        "error-state-value-123456",
+                        "error-nonce-value-abcdef0123",
+                        300L
+                    )
+                )
+            },
+            credentialProvider = GoogleIdTokenProvider { _, _ -> "temporary-id-token" },
+            exchange = { _, _, _ -> Result.failure(IllegalStateException("exchange failed")) },
+            sessionStore = store
+        )
+
+        val error = assertThrows(IllegalStateException::class.java) {
+            runBlocking { flow.signIn() }
+        }
+
+        assertEquals("exchange failed", error.message)
+        assertNull(store.readPendingFlow())
+        assertNull(store.readSession())
     }
 
     @Test
@@ -174,22 +249,10 @@ class SecureSessionStoreTest {
         assertFalse(isDeveloperCredentialEnabled(true, "  "))
     }
 
-    private fun storeWithPendingFlow(): Pair<SecureSessionStore, PendingOidcFlow> {
-        val store = SecureSessionStore(MemoryEncryptedSessionStorage(), TestSessionCipher())
-        val flow = PendingOidcFlow(
-            state = "server-state-value-123456",
-            codeVerifier = "verifier-never-logs-and-stays-encrypted-0123456789abcd",
-            redirectUri = OIDC_REDIRECT_URI,
-            expiresAtEpochMillis = 5_000L
-        )
-        assertTrue(store.savePendingFlow(flow))
-        return store to flow
-    }
-
     private fun sampleSession() = UserSession(
         accessToken = "access-token-secret",
         refreshToken = "refresh-token-secret",
-        expiresAtEpochMillis = 10_000L,
+        expiresAtEpochMillis = 10_000,
         refreshExpiresAt = "2030-01-01T00:00:00Z",
         deviceId = "device-id-display-only",
         email = "user@example.test",
