@@ -513,7 +513,7 @@ jobs:
           PY
 
       - name: Upload backend CycloneDX SBOM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: backend-requirements-cyclonedx-sbom
           path: backend-requirements.cdx.json
@@ -534,7 +534,7 @@ jobs:
           java-version: "17"
 
       - name: Set up Gradle and cache dependencies
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
 
       - name: Build release APK
         working-directory: android
@@ -553,5 +553,6 @@ jobs:
           python .github/scripts/check_release_apk.py "$APK" "$RUNNER_TEMP/release-manifest.xml"
 
 # Remaining Phase 1+ gates to be enabled alongside application code (PRD-v1.3.md Section 11.2):
+# Current SCA and SBOM jobs cover backend/requirements.txt only.
 # - API Security test suite (TC-SEC-01..48)
-# - Isolated signed release
+# - Android/Gradle SCA and isolated signed release
