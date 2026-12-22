@@ -103,6 +103,34 @@ class SecurityFloorStoreTest {
         assertEquals(elapsed, cached?.verifiedElapsedMillis)
     }
 
+    @Test fun tcSec28_rejectsValidLowerSequenceWithoutChangingPersistedFloorOrVerifiedAt() {
+        val signer = SigningFixture()
+        val prefs = MemoryPreferences()
+        val context = MemoryContext(prefs)
+        val store = SecurityFloorStore(context, signer.keys)
+        val persistedSeq = 3L
+        val lowerSeq = persistedSeq - 1L
+        val validUntil = Instant.parse("2027-01-03T00:00:00Z").epochSecond
+        val wall = Instant.parse("2026-12-22T12:00:00Z").toEpochMilli()
+        val elapsed = 75_000L
+
+        assertTrue(store.accept(signer.envelope(seq = persistedSeq, validUntil = validUntil), wall, elapsed))
+        val originalRecord = prefs.getString("record", null)
+        assertNotNull(originalRecord)
+
+        val lowerManifest = signer.envelope(seq = lowerSeq, validUntil = validUntil)
+        assertEquals(lowerSeq, SecurityFloor.verify(lowerManifest, signer.keys).seq)
+        assertTrue(SecurityFloor.isFreshAtAcceptance(validUntil, wall + 1_000L))
+        assertFalse(store.accept(lowerManifest, wall + 1_000L, elapsed + 1_000L))
+
+        val restartedStore = SecurityFloorStore(context, signer.keys)
+        val unchanged = restartedStore.load()!!
+        assertEquals(persistedSeq, unchanged.seq)
+        assertEquals(wall, unchanged.verifiedWallMillis)
+        assertEquals(elapsed, unchanged.verifiedElapsedMillis)
+        assertEquals(originalRecord, prefs.getString("record", null))
+    }
+
     @Test fun identicalFloorCanBeReverifiedWithinGraceButNotAtTheInclusiveBoundary() {
         val fixture = fixture()
         val prefs = MemoryPreferences()
