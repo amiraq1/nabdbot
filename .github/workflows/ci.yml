@@ -455,6 +455,104 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -B -m pytest -v worker/tests
 
-# Phase 1+ gates to be enabled alongside application code (PRD-v1.3.md Section 11.2):
+  python-sca:
+    name: Python SCA (pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Audit backend requirements (fail on any vulnerability)
+        run: |
+          python -m pip install --no-cache-dir "pip-audit==2.10.1"
+          pip-audit --requirement backend/requirements.txt --strict
+          echo "SCA SUMMARY: pip-audit found no known vulnerabilities in backend/requirements.txt."
+
+  python-sbom:
+    name: Python CycloneDX SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Build resolved backend dependency environment
+        run: |
+          python -m venv "$RUNNER_TEMP/backend-runtime"
+          "$RUNNER_TEMP/backend-runtime/bin/python" -m pip install --no-cache-dir -r backend/requirements.txt
+          "$RUNNER_TEMP/backend-runtime/bin/python" -m pip uninstall -y pip
+
+      - name: Generate CycloneDX JSON SBOM from backend requirements
+        run: |
+          python -m pip install --no-cache-dir "cyclonedx-bom==9.0.2"
+          cyclonedx-py environment "$RUNNER_TEMP/backend-runtime/bin/python" \
+            --output-format JSON \
+            --output-file backend-requirements.cdx.json \
+            --output-reproducible
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          sbom = json.loads(Path("backend-requirements.cdx.json").read_text(encoding="utf-8"))
+          components = sbom.get("components", [])
+          if not components:
+              raise SystemExit("CycloneDX SBOM contains no backend dependencies")
+          print(
+              "SBOM SUMMARY: CycloneDX JSON generated for "
+              f"{len(components)} resolved backend packages from backend/requirements.txt."
+          )
+          PY
+
+      - name: Upload backend CycloneDX SBOM artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: backend-requirements-cyclonedx-sbom
+          path: backend-requirements.cdx.json
+          if-no-files-found: error
+          retention-days: 30
+
+  release-apk-security:
+    name: Release APK Static Security Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle and cache dependencies
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+
+      - name: Build release APK
+        working-directory: android
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: Install hardened XML parser for manifest validation
+        run: python -m pip install --no-cache-dir "defusedxml==0.7.1"
+
+      - name: Verify release manifest and packaged content
+        run: |
+          APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -s "$APK"
+          APKANALYZER="$(find "${ANDROID_HOME:?ANDROID_HOME is required}" -type f -name apkanalyzer -perm -111 -print -quit)"
+          test -n "$APKANALYZER"
+          "$APKANALYZER" manifest print "$APK" > "$RUNNER_TEMP/release-manifest.xml"
+          python .github/scripts/check_release_apk.py "$APK" "$RUNNER_TEMP/release-manifest.xml"
+
+# Remaining Phase 1+ gates to be enabled alongside application code (PRD-v1.3.md Section 11.2):
+# Current SCA and SBOM jobs cover backend/requirements.txt only.
 # - API Security test suite (TC-SEC-01..48)
-# - SCA dependency scan, APK static check, SBOM generation, and isolated signed release
+# - Android/Gradle SCA and isolated signed release
