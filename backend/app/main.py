@@ -1230,7 +1230,25 @@ def create_app(
         effective_mode = payload.mode if payload.mode is not None else conv.default_mode
         requested_tools = payload.tools if payload.tools is not None else ["model"]
         # Enforce mode and requested tools on the server BEFORE touching the gateway.
-        app.state.policy_engine.enforce_tools(effective_mode, requested_tools)
+        try:
+            app.state.policy_engine.enforce_tools(effective_mode, requested_tools)
+        except PolicyViolationError as exc:
+            denied_tool = exc.details.get("tool")
+            if denied_tool is not None:
+                try:
+                    await _store_call(
+                        app.state.store,
+                        "record_tool_policy_denial",
+                        user_id=auth.user_id,
+                        mode=effective_mode,
+                        tool_name=app.state.policy_engine.audit_tool_name(denied_tool),
+                        policy_code=exc.code,
+                    )
+                except Exception:
+                    logging.getLogger(__name__).error(
+                        "Policy denial audit failed; request remains denied."
+                    )
+            raise
 
         history = await _store_call(app.state.store, "list_messages",
             user_id=auth.user_id, conversation_id=conversation_id, limit=19
