@@ -432,7 +432,7 @@ jobs:
         env:
           PYTHONPATH: backend
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -B -m pytest -v backend/tests/test_api.py
+        run: python -B -m pytest -v -rs backend/tests --ignore=backend/tests/db
 
   worker-unit-tests:
     name: Durable Worker Unit Tests
