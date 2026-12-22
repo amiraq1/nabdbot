@@ -6,9 +6,10 @@ from __future__ import annotations
 import json
 import re
 import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
+
+from defusedxml import ElementTree as ET
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 TEST_SENTINELS = (

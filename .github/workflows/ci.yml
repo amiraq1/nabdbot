@@ -540,6 +540,9 @@ jobs:
         working-directory: android
         run: ./gradlew --no-daemon assembleRelease
 
+      - name: Install hardened XML parser for manifest validation
+        run: python -m pip install --no-cache-dir "defusedxml==0.7.1"
+
       - name: Verify release manifest and packaged content
         run: |
           APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
