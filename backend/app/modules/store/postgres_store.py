@@ -129,6 +129,51 @@ class PostgresStore:
                     )
                 yield conn
 
+    def record_tool_policy_denial(
+        self,
+        *,
+        user_id: str,
+        mode: str,
+        tool_name: str,
+        policy_code: str,
+    ) -> None:
+        """Record a policy-denied tool request as one tenant-scoped audit transaction."""
+        from psycopg.types.json import Jsonb
+
+        correlation_id = uuid.uuid4()
+        safe_mode = mode if mode in {"discussion", "execute"} else "unknown"
+        safe_policy_code = policy_code if policy_code in {
+            "POLICY_INVALID_MODE",
+            "POLICY_UNKNOWN_TOOL",
+            "POLICY_MODE_VIOLATION",
+            "POLICY_EXTERNAL_EFFECT_DISABLED",
+        } else "POLICY_DENIED"
+        safe_tool_name = tool_name if isinstance(tool_name, str) else "unknown"
+        if not safe_tool_name:
+            safe_tool_name = "unknown"
+        idempotency_key = f"tool-policy-denial:{correlation_id}"
+        metadata = Jsonb({"mode": safe_mode, "policy_code": safe_policy_code})
+
+        with self._transaction(user_id=user_id) as conn:
+            conn.execute(
+                """
+                SELECT * FROM public.record_audit_intent(
+                    %s, 'user', 'tool.policy.denied', 'tool', %s,
+                    NULL, NULL, %s, %s, NULL
+                )
+                """,
+                (correlation_id, safe_tool_name, idempotency_key, metadata),
+            )
+            conn.execute(
+                """
+                SELECT * FROM public.record_audit_outcome(
+                    %s, 'denied', 'outcome', 'user', 'tool.policy.denied',
+                    'tool', %s, NULL, NULL, %s, %s, NULL
+                )
+                """,
+                (correlation_id, safe_tool_name, idempotency_key, metadata),
+            )
+
     def verify_runtime_role(self) -> None:
         """Fail startup unless the login is non-privileged and can assume nabdbot_app."""
         try:

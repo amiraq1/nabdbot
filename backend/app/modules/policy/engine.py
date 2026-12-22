@@ -194,6 +194,12 @@ class PolicyEngine:
             )
         return decision
 
+    def audit_tool_name(self, tool_name: object) -> str:
+        """Return a registered tool name, or a constant for untrusted names."""
+        if isinstance(tool_name, str) and tool_name in self._tools:
+            return tool_name
+        return "unknown"
+
     def enforce_tools(self, mode: str, tool_names: Sequence[str]) -> list[PolicyDecision]:
         self.validate_mode(mode)
         return [self.enforce_tool(mode, tool_name) for tool_name in tool_names]
