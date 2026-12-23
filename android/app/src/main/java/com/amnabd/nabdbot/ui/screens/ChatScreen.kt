@@ -1,5 +1,9 @@
 package com.amnabd.nabdbot.ui.screens
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -62,6 +66,8 @@ import com.amnabd.nabdbot.data.BackendSettings
 import com.amnabd.nabdbot.data.ConversationSummary
 import com.amnabd.nabdbot.data.NabdbotApi
 import com.amnabd.nabdbot.data.UserSession
+import com.amnabd.nabdbot.data.buildWebSearchUrl
+import com.amnabd.nabdbot.data.extractExplicitWebSearchQuery
 import com.amnabd.nabdbot.ui.theme.NabdbotSpacing
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -241,6 +247,60 @@ fun ChatScreen(
     fun send(text: String, appendUser: Boolean = true) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() || isSending) return
+
+        val webSearchQuery = extractExplicitWebSearchQuery(trimmed)
+        if (webSearchQuery != null) {
+            val searchUrl = try {
+                buildWebSearchUrl(webSearchQuery)
+            } catch (_: IllegalArgumentException) {
+                Toast.makeText(
+                    context,
+                    if (isRtl) "استعلام البحث أطول من الحد المسموح (512 حرفاً)."
+                    else "Search query exceeds the 512-character limit.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+
+            val requestId = UUID.randomUUID().toString()
+            val replyId = "web-search-$requestId"
+            if (appendUser) {
+                messages = messages + ChatMessage(
+                    id = "user-$requestId",
+                    fromUser = true,
+                    text = trimmed
+                )
+            }
+            messages = messages + ChatMessage(
+                id = replyId,
+                fromUser = false,
+                text = if (isRtl) {
+                    "تم فتح DuckDuckGo للبحث عن: $webSearchQuery"
+                } else {
+                    "Opened DuckDuckGo to search for: $webSearchQuery"
+                }
+            )
+            lastMessage = null
+            failedAssistantId = null
+            errorMessage = null
+            try {
+                context.startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse(searchUrl))
+                        .addCategory(Intent.CATEGORY_BROWSABLE)
+                )
+            } catch (_: ActivityNotFoundException) {
+                val failureText = if (isRtl) {
+                    "تعذّر فتح متصفح للبحث في DuckDuckGo."
+                } else {
+                    "Could not open a browser for DuckDuckGo search."
+                }
+                messages = messages.map { message ->
+                    if (message.id == replyId) message.copy(text = failureText) else message
+                }
+                Toast.makeText(context, failureText, Toast.LENGTH_LONG).show()
+            }
+            return
+        }
 
         val baseUrl = backendBaseUrl
         if (baseUrl.isBlank()) {
