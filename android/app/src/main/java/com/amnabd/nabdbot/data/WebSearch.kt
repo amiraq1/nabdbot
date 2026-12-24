@@ -4,6 +4,18 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
 private const val MAX_WEB_SEARCH_QUERY_CHARS = 512
+private fun Char.isSearchCommandSeparator(): Boolean {
+    if (isWhitespace()) return true
+    return when (Character.getType(this)) {
+        Character.DASH_PUNCTUATION.toInt(),
+        Character.START_PUNCTUATION.toInt(),
+        Character.END_PUNCTUATION.toInt(),
+        Character.INITIAL_QUOTE_PUNCTUATION.toInt(),
+        Character.FINAL_QUOTE_PUNCTUATION.toInt(),
+        Character.OTHER_PUNCTUATION.toInt() -> true
+        else -> false
+    }
+}
 
 private val EXPLICIT_WEB_SEARCH_PREFIXES = listOf(
     "من فضلك ابحث على الويب عن",
@@ -33,11 +45,10 @@ private val EXPLICIT_WEB_SEARCH_PREFIXES = listOf(
 internal fun extractExplicitWebSearchQuery(message: String): String? {
     val normalized = message.trim()
     val prefix = EXPLICIT_WEB_SEARCH_PREFIXES.firstOrNull {
-        normalized.startsWith(it, ignoreCase = true)
+        normalized.startsWith(it, ignoreCase = true) &&
+            (normalized.length == it.length || normalized[it.length].isSearchCommandSeparator())
     } ?: return null
-    val query = normalized.drop(prefix.length).trimStart { character ->
-        character.isWhitespace() || character in ":：-–—"
-    }
+    val query = normalized.drop(prefix.length).trimStart { it.isSearchCommandSeparator() }
     return query.takeIf { it.isNotBlank() }
 }
 

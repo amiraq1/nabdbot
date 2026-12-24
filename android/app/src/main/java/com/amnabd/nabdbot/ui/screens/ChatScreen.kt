@@ -244,9 +244,9 @@ fun ChatScreen(
         inputText = ""
     }
 
-    fun send(text: String, appendUser: Boolean = true) {
+    fun send(text: String, appendUser: Boolean = true): Boolean {
         val trimmed = text.trim()
-        if (trimmed.isEmpty() || isSending) return
+        if (trimmed.isEmpty() || isSending) return false
 
         val webSearchQuery = extractExplicitWebSearchQuery(trimmed)
         if (webSearchQuery != null) {
@@ -259,7 +259,7 @@ fun ChatScreen(
                     else "Search query exceeds the 512-character limit.",
                     Toast.LENGTH_LONG
                 ).show()
-                return
+                return false
             }
 
             val requestId = UUID.randomUUID().toString()
@@ -299,7 +299,7 @@ fun ChatScreen(
                 }
                 Toast.makeText(context, failureText, Toast.LENGTH_LONG).show()
             }
-            return
+            return true
         }
 
         val baseUrl = backendBaseUrl
@@ -310,7 +310,7 @@ fun ChatScreen(
                 "Set the backend base URL in Settings before sending."
             }
             lastMessage = null
-            return
+            return false
         }
 
         val token = accessToken
@@ -454,6 +454,7 @@ fun ChatScreen(
                 settleFailure(BackendException(0, "انقطع اتصال البث قبل اكتمال الرد."))
             }
         }
+        return true
     }
 
     fun retryLastSend() {
@@ -639,8 +640,9 @@ fun ChatScreen(
             FilledIconButton(
                 onClick = {
                     val text = inputText
-                    send(text)
-                    inputText = ""
+                    if (send(text)) {
+                        inputText = ""
+                    }
                 },
                 enabled = !isSending && inputText.isNotBlank(),
                 colors = IconButtonDefaults.filledIconButtonColors(

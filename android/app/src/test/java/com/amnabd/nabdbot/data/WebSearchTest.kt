@@ -47,6 +47,28 @@ class WebSearchTest {
     }
 
     @Test
+    fun rejectsEnglishSearchPrefixesAttachedToLongerWords() {
+        assertNull(extractExplicitWebSearchQuery("look upstairs"))
+        assertNull(extractExplicitWebSearchQuery("search forensics"))
+        assertNull(extractExplicitWebSearchQuery("search for2026"))
+        assertNull(extractExplicitWebSearchQuery("search for_query"))
+    }
+
+    @Test
+    fun rejectsArabicSearchPrefixesAttachedToLongerWords() {
+        assertNull(extractExplicitWebSearchQuery("ابحث عنالطقس"))
+        assertNull(extractExplicitWebSearchQuery("ابحث في الإنترنتعنالطقس"))
+    }
+
+    @Test
+    fun acceptsWhitespaceAndPunctuationBoundariesInBothLanguages() {
+        assertEquals("weather today", extractExplicitWebSearchQuery("search for weather today"))
+        assertEquals("weather today", extractExplicitWebSearchQuery("search for،weather today"))
+        assertEquals("الطقس اليوم", extractExplicitWebSearchQuery("ابحث عن: الطقس اليوم"))
+        assertEquals("الطقس اليوم", extractExplicitWebSearchQuery("ابحث عن،الطقس اليوم"))
+    }
+
+    @Test
     fun ordinaryOrNonLeadingSearchMentionsDoNotTriggerBrowserSearch() {
         assertNull(extractExplicitWebSearchQuery("اشرح لي كيف أبحث على الويب عن هذا الموضوع"))
         assertNull(extractExplicitWebSearchQuery("هل بحثت على الويب؟"))
